@@ -39,6 +39,9 @@ struct Screen {
 };
 Screen screens[limit];
 
+struct Slot;
+Slot *pressed, *hovered;
+
 struct Slot {
     wchar_t device[CCHDEVICENAME]{};
     Source source;
@@ -46,7 +49,7 @@ struct Slot {
     HWND window = nullptr;
     Renderer* renderer = nullptr;
     bool covered = false, playing = false;
-    ULONGLONG mouseTime = 0;
+    LONGLONG mouseTime = 0;
 
     bool Active() const { return source.kind != Kind::None; }
     bool Interactive() const {
@@ -54,6 +57,8 @@ struct Slot {
                            source.kind == Kind::Web);
     }
     void Detach() {
+        if (hovered == this) hovered = nullptr;
+        if (pressed == this) pressed = nullptr;
         auto old = renderer;
         renderer = nullptr;
         playing = false;
@@ -184,7 +189,8 @@ LRESULT CALLBACK Surface(HWND w, UINT msg, WPARAM a, LPARAM b) {
 
 // Passive raw input leaves Explorer in charge of hit testing, box selection,
 // drag/drop and context menus. No mouse hook, cursor polling or input injection.
-Slot* pressed;
+HWND desktopList;
+ComPtr<IAccessible> desktopIcons;
 POINT lastPoint;
 bool Blank(POINT p) {
     HWND hit = WindowFromPoint(p);
@@ -199,15 +205,18 @@ bool Blank(POINT p) {
     if (lstrcmpW(name,L"SysListView32")) return false;
     HWND parent = GetParent(hit);
     if (!GetClassNameW(parent,name,ARRAYSIZE(name)) || lstrcmpW(name,L"SHELLDLL_DefView")) return false;
-    ComPtr<IAccessible> object;
-    VARIANT child{}, role{};
-    bool blank = SUCCEEDED(AccessibleObjectFromPoint(p,&object,&child)) && object &&
-        child.vt == VT_I4 && child.lVal == CHILDID_SELF &&
-        SUCCEEDED(object->get_accRole(child,&role)) && role.vt == VT_I4 &&
-        (role.lVal == ROLE_SYSTEM_LIST || role.lVal == ROLE_SYSTEM_CLIENT ||
-         role.lVal == ROLE_SYSTEM_PANE);
+    if (desktopList != hit || !desktopIcons) {
+        desktopIcons.Reset();
+        desktopList = hit;
+        if (FAILED(AccessibleObjectFromWindow(hit,OBJID_CLIENT,IID_PPV_ARGS(&desktopIcons))) ||
+            !desktopIcons) return false;
+    }
+    VARIANT child{};
+    auto icons = desktopIcons;
+    HRESULT hr = icons->accHitTest(p.x,p.y,&child);
+    bool blank = hr == S_OK && child.vt == VT_I4 && child.lVal == CHILDID_SELF;
     VariantClear(&child);
-    VariantClear(&role);
+    if (FAILED(hr)) desktopIcons.Reset();
     return blank;
 }
 
@@ -226,12 +235,19 @@ void RawMouse(HRAWINPUT handle) {
         if (screen && screen->monitor == monitor) { target = &slot; break; }
     }
     if (target && !flags) {
-        ULONGLONG now = GetTickCount64();
-        if ((now-target->mouseTime)*target->options.inputHz < 1000) return;
-        target->mouseTime = now;
+        LARGE_INTEGER now, hz;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&hz);
+        if ((now.QuadPart-target->mouseTime)*target->options.inputHz < hz.QuadPart) return;
+        target->mouseTime = now.QuadPart;
     }
     if (target && ((pressed && pressed != target) || !Blank(p) ||
-                   !ScreenToClient(target->window,&p))) target = nullptr;
+                   !target->Interactive() || !ScreenToClient(target->window,&p))) target = nullptr;
+    if (hovered != target) {
+        if (hovered && hovered->Interactive() && hovered->source.kind != Kind::Pendulum)
+            hovered->renderer->Mouse(WM_MOUSELEAVE,0,lastPoint);
+        hovered = target;
+    }
     if (pressed && (flags & RI_MOUSE_LEFT_BUTTON_UP)) {
         if (pressed->Interactive()) pressed->renderer->Mouse(WM_LBUTTONUP,0,target ? p : lastPoint);
         pressed = nullptr;
@@ -252,6 +268,11 @@ void UpdateInput() {
     bool needed = false;
     for (auto& slot : slots) if (slot.Interactive()) needed = true;
     if (pressed && !pressed->Interactive()) pressed = nullptr;
+    if (hovered && !hovered->Interactive()) hovered = nullptr;
+    if (!needed) {
+        desktopIcons.Reset();
+        desktopList = nullptr;
+    }
     if (needed == input) return;
     RAWINPUTDEVICE mouse{1,2,DWORD(needed ? RIDEV_INPUTSINK : RIDEV_REMOVE),needed ? control : nullptr};
     if (RegisterRawInputDevices(&mouse,1,sizeof(mouse))) input = needed;
@@ -362,7 +383,7 @@ bool ReadOptions(unsigned m, Source& src, Options& options, bool& globalPause) {
 bool ApplySource(unsigned monitor, const wchar_t* inputPath, const Options& options, bool globalPause) {
     if (busy || shuttingDown) return false;
     if (monitor > count || !count) return Warn(L"找不到目标显示器。");
-    if (!options.fps || options.fps > 60 || options.scale < 25 || options.scale > 100 ||
+    if (!options.fps || options.fps > 240 || options.scale < 25 || options.scale > 100 ||
         !options.inputHz || options.inputHz > 120) return Warn(L"场景参数超出范围。");
     Source src;
     if (const auto problem = ResolveSource(inputPath,src)) return Warn(problem);
@@ -549,7 +570,7 @@ bool Parse(int argc, wchar_t** argv, Request& r) {
             if (++i == argc) return false;
             wchar_t* end;
             auto n = wcstoul(argv[i],&end,10);
-            if (*end || !n || n > 120) return false;
+            if (*end || !n || n > 240) return false;
             if (!lstrcmpW(arg,L"--monitor")) { r.monitor = n; monitor = true; }
             else if (!lstrcmpW(arg,L"--fps")) r.options.fps = n;
             else if (!lstrcmpW(arg,L"--scale")) r.options.scale = n;
@@ -632,7 +653,7 @@ int WINAPI wWinMain(HINSTANCE module,HINSTANCE,LPWSTR,int) {
     Request r;
     if (!argv || !Parse(argc,argv,r)) {
         Print(L"WispWall.exe [文件路径 | :pendulum | :turbulence | :starlight | :aurora]\r\n"
-              L"[--monitor N | --all] [--fps 1..60] [--scale 25..100] [--input-hz 1..120]\r\n"
+              L"[--monitor N | --all] [--fps 1..240] [--scale 25..100] [--input-hz 1..120]\r\n"
               L"[--global-pause] [--audio]\r\n\r\n"
               L"WispWall.exe --status | --pause | --resume | --stop [--monitor N]\r\n");
         return argc == 2 && !lstrcmpW(argv[1],L"--help") ? 0 : 2;

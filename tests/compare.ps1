@@ -10,22 +10,27 @@ $dir = (Resolve-Path -LiteralPath $Build).Path
 $report = Join-Path $dir ('measure-' + (Get-Date -Format yyyyMMdd-HHmmss))
 New-Item -ItemType Directory -Path $report | Out-Null
 $original = Get-Content -Raw -LiteralPath $Reference -Encoding utf8
-if (!$original.Contains('    drawRodsAndBobs(pts);') -or !$original.Contains('  function step(now){')) {
+if (!$original.Contains('    drawRodsAndBobs(pts);') -or !$original.Contains('  function step(now){') -or
+    !$original.Contains('    updateStats(now);')) {
     throw 'This comparison requires the supplied Double Pendulum HTML.'
 }
-# Expose draw counts without a DOM operation on every frame. Never modify the original.
-$copy = $original.Replace('    drawRodsAndBobs(pts);', '    drawRodsAndBobs(pts); if ((++drawCount % 10) === 0) document.title = String(drawCount);').Replace('  function step(now){','  let drawCount=0; function step(now){')
+# Only count completed Canvas draws, after the page's own FPS gate. Keep its
+# default targetFPS, localStorage, physics, dimensions and RAF scheduling intact.
+# The probe reads this counter at phase boundaries, with no per-frame IPC.
+$copy = $original.Replace('  function step(now){', '  window.__wispDraws = 0; function step(now){')
+$copy = $copy.Replace('    updateStats(now);', '    updateStats(now); ++window.__wispDraws;')
 Set-Content -LiteralPath (Join-Path $report 'reference.html') -Value $copy -Encoding utf8
 $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $dir 'benchmark-data'
 function Wait-ProbePhase([string] $File, [string] $Phase, $Process) {
     $timeout = [DateTime]::UtcNow.AddSeconds($Warmup + $Seconds + 20)
-    while (!(Select-String -LiteralPath $File -Pattern "^$Phase " -Quiet)) {
+    while (!($line = Select-String -LiteralPath $File -Pattern "^$Phase " | Select-Object -First 1)) {
         if ($Process.HasExited -or [DateTime]::UtcNow -gt $timeout) { throw "Probe failed at $Phase" }
         Start-Sleep -Milliseconds 80
     }
+    if ($line.Line -notmatch ' hr=00000000 ') { throw "Probe error in $File at $($line.Line)" }
 }
 foreach ($round in 1..$Repeat) {
-    foreach ($case in @('reference.html 60 100',':pendulum 60 100',':pendulum 24 75',':turbulence 24 75',':starlight 24 75')) {
+    foreach ($case in @('reference.html default 100',':pendulum 60 100',':turbulence 60 100',':starlight 60 100')) {
         $name = "$round-" + $case.Replace(':','').Replace(' ','-')
         $log = Join-Path $report "$name.log"
         $saved = Join-Path $report "$name.csv"

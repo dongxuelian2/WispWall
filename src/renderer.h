@@ -2,9 +2,9 @@
 #include <windows.h>
 
 struct Options {
-    unsigned fps = 24;          // scene frames per second
-    unsigned scale = 75;        // scene resolution, percent per axis
-    unsigned inputHz = 30;      // max mouse move updates per second
+    unsigned fps = 60;          // scene frames per second
+    unsigned scale = 100;       // scene resolution, percent per axis
+    unsigned inputHz = 120;     // max mouse move updates per second
     bool audio = false;         // loopback, scenes only
 };
 

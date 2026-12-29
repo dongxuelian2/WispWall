@@ -10,6 +10,10 @@ $files = @('WispWall.exe', 'WebView2Loader.dll', 'WebView2-LICENSE.txt', 'WebVie
 foreach ($file in $files) {
     Copy-Item -LiteralPath (Join-Path $bin $file) -Destination $dest -Force
 }
+if (Test-Path -LiteralPath (Join-Path $bin 'showcase.exe')) {
+    $files += '三款动态预览.exe'
+    Copy-Item -LiteralPath (Join-Path $bin 'showcase.exe') -Destination (Join-Path $dest '三款动态预览.exe') -Force
+}
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination $dest -Force
 $assets = @('starlight.png', 'ripple.hlsl', 'wispwall.json')
 foreach ($file in $assets) {

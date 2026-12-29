@@ -29,19 +29,44 @@ static bool Test(Renderer* scene, HWND w, const wchar_t* path) {
         return false;
     }
     if (scene->Stats().frames || FAILED(scene->SetPlaying(true))) return false;
+    const bool fluid = !lstrcmpW(path,L":turbulence");
+    auto quiet = [&]() {
+        auto a = scene->Stats();
+        if (!Pump(scene,w,190)) return false;
+        auto b = scene->Stats();
+        return a.frames + a.dropped > 0 && a.frames == b.frames &&
+               a.dropped == b.dropped && a.seconds == b.seconds;
+    };
+    if (fluid && !quiet()) return false;
     scene->Mouse(WM_MOUSEMOVE, 0, {240, 180});
+    if (fluid) {
+        if (!Pump(scene,w,60)) return false;
+        scene->Mouse(WM_MOUSEMOVE, 0, {465, 240});
+        scene->Mouse(WM_MOUSELEAVE, 0, {});
+    }
     if (!Pump(scene, w, 550) || FAILED(scene->SetPlaying(false))) return false;
     const Statistics before = scene->Stats();
     if (!Pump(scene, w, 250)) return false;
     const Statistics paused = scene->Stats();
     SetWindowPos(w, nullptr, 0, 0, 800, 450, SWP_NOACTIVATE | SWP_NOZORDER);
     scene->Resize();
-    if (FAILED(scene->SetPlaying(true)) || !Pump(scene, w, 330)) return false;
+    if (FAILED(scene->SetPlaying(true))) return false;
+    if (fluid) {
+        if (!quiet()) return false;
+        scene->Mouse(WM_LBUTTONDOWN,MK_LBUTTON,{385,215});
+    }
+    if (!Pump(scene, w, 330)) return false;
     const Statistics after = scene->Stats();
     std::printf("frames=%llu/%llu/%llu elapsed=%.3f/%.3f/%.3f dropped=%llu\n",
                 before.frames, paused.frames, after.frames, before.seconds, paused.seconds,
                 after.seconds, after.dropped);
     // Some drivers report DXGI_STATUS_OCCLUDED for every hidden-window present.
+    if (fluid) {
+        if (!Pump(scene,w,9100) || !quiet()) return false;
+        const auto asleep = scene->Stats();
+        scene->Mouse(WM_MOUSEMOVE,0,{421,208});
+        if (!Pump(scene,w,130) || scene->Stats().seconds <= asleep.seconds) return false;
+    }
     return before.frames + before.dropped > 1 && paused.frames == before.frames &&
            paused.dropped == before.dropped && paused.seconds == before.seconds &&
            after.seconds > paused.seconds && after.seconds - paused.seconds < .55;

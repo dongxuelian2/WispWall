@@ -1,2 +1,2 @@
 pid,seconds,logical_cpus,cpu_one_core_pct,cpu_machine_pct,processes,threads,handles,private_commit_mib,private_ws_mib,gpu_3d_pct,gpu_video_decode_pct,gpu_dedicated_mib,gpu_shared_mib,dwm_cpu_one_core_pct,dwm_cpu_machine_pct,dwm_processes,dwm_threads,dwm_handles,dwm_private_commit_mib,dwm_private_ws_mib,dwm_gpu_3d_pct,dwm_gpu_video_decode_pct,dwm_gpu_dedicated_mib,dwm_gpu_shared_mib
-37136,12.0168,16,0.1300,0.0081,1.0000,6.0000,168.0000,2.1836,1.6406,0.0000,0.0000,0.0000,0.0000,36.7716,2.2982,1.0000,69.0000,2243.0833,291.3717,69.1374,19.4048,0.0000,1905.7695,3.0742
+33712,12.0227,16,0.0000,0.0000,1.0000,5.7500,168.0000,2.1995,1.6403,0.0000,0.0000,0.0000,0.0000,0.7780,0.0486,1.0000,69.0000,2184.0000,338.9681,72.9173,0.2567,0.0000,2040.3008,4.8047

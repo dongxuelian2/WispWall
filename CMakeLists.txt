@@ -80,9 +80,17 @@ if(BUILD_TESTING)
     endif()
     add_executable(render_probe tests/probe.cpp src/scene.cpp src/pendulum.cpp)
     wisp_native(render_probe)
+    add_executable(showcase WIN32 tests/showcase.cpp src/scene.cpp src/pendulum.cpp)
+    wisp_native(showcase)
+    add_custom_command(TARGET showcase POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:showcase>/examples"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PROJECT_SOURCE_DIR}/examples/starlight.png"
+                "$<TARGET_FILE_DIR:showcase>/examples/starlight.png" VERBATIM)
     if(MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
         target_sources(render_probe PRIVATE src/allocation.cpp)
         target_compile_options(render_probe PRIVATE "$<$<CONFIG:Release>:-Oz>")
+        target_sources(showcase PRIVATE src/allocation.cpp)
+        target_compile_options(showcase PRIVATE "$<$<CONFIG:Release>:-Oz>")
     endif()
     add_test(NAME pendulum COMMAND render_probe :pendulum 60 100 1 1 1)
     if(WISPWALL_WEB)

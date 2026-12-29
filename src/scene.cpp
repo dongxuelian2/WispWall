@@ -1,6 +1,7 @@
 #include "renderer.h"
 #include "frame_timer.h"
 #include "particles.h"
+#include "fluid.h"
 
 #include <audioclient.h>
 #include <mmdeviceapi.h>
@@ -61,46 +62,6 @@ float4 main(float4 position : SV_Position) : SV_Target {
     return float4(color,1);
 })";
 
-constexpr char turbulence[] = R"(
-cbuffer Scene : register(b0) {
-    float2 resolution; float time; float audio; float2 mouse;
-};
-
-// Two counter-rotating eddies pull a shear layer into spiral filaments.
-// Warp coordinates analytically instead of integrating a simulation grid.
-float2 eddy(float2 p, float2 center, float spin) {
-    float2 q = p - center;
-    float s, c;
-    sincos(spin / (1 + 36 * dot(q,q)), s, c);
-    return center + float2(c*q.x - s*q.y, s*q.x + c*q.y);
-}
-
-float4 main(float4 position : SV_Position) : SV_Target {
-    float2 p = (position.xy - .5 * resolution) / resolution.y;
-    float2 tilt = mouse / resolution - .5;
-    float t = .32 * time;
-    float2 q = p + tilt * .078;
-    q.y += .080 * sin(3*q.x - .76*t);
-    q = eddy(q, float2(.30 + .12*sin(t), -.01 + .11*cos(.72*t)), 6.0 + 1.3*sin(.83*t));
-    q = eddy(q, float2(-.31 + .09*cos(.81*t), .03 + .10*sin(.93*t)), -5.6 - 1.1*cos(.88*t));
-    q = eddy(q, float2(.018*sin(t), -.18 + .04*cos(t)), 2.5 + .6*sin(1.6*t));
-
-    q.x -= .17 * t;
-    q.y += .043*sin(7*q.x + .91*t + 2*q.y) + .018*sin(14*q.x - .87*t - 5*q.y);
-    float u = q.y + .005*sin(37*q.x + 11*q.y - t);
-    float h = 13*u + .58*sin(12*u + 2.3*q.x + t);
-    float2 phase = float2(12, 29)*h + float2(1.7,-2.1)*t;
-    float2 bands = (.5 + .5*cos(phase)) * saturate(1 - .28*fwidth(phase));
-    float thread = .50*bands.x*bands.x + .20*bands.y;
-    float mist = .5 + .5*sin(2.4*h + .58*cos(6*h + t));
-    float energy = exp2(-12 * abs(u)) * (.23 + .44*mist + thread);
-    float3 deep = float3(.012,.031,.077) + float3(.026,.103,.16)*exp2(-5*abs(u));
-    float3 ink = lerp(float3(.09,.81,.89), float3(.19,.31,.84), smoothstep(-.16,.16,u));
-    ink = lerp(ink,float3(1.0,.53,.21), smoothstep(.20,.64,sin(6*u - 2*q.x - .34*t)));
-    float3 color = deep + (ink + float3(.35,.37,.36)*thread) * energy * (1.33 + .62*audio);
-    return float4(color,1);
-})";
-
 struct Library {
     HMODULE handle;
     ~Library() { if (handle) FreeLibrary(handle); }
@@ -119,8 +80,6 @@ HRESULT Compile(pD3DCompile compiler, const char* text, SIZE_T length, const cha
 HRESULT PixelShader(pD3DCompile compiler, const wchar_t* path, ID3DBlob** result) {
     if (lstrcmpiW(path, L":aurora") == 0)
         return Compile(compiler, aurora, sizeof(aurora)-1, "ps_4_0", result);
-    if (lstrcmpiW(path, L":turbulence") == 0)
-        return Compile(compiler, turbulence, sizeof(turbulence)-1, "ps_4_0", result);
 
     HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                               FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -222,6 +181,7 @@ class Scene final : public Renderer {
     Statistics stats;
     bool playing = false;
     bool starlight = false;
+    bool turbulence = false;
     double frequency = 0, last = 0, next = 0;
     float cursorX = .5f, cursorY = .5f;
     UINT width = 0, height = 0;
@@ -234,6 +194,7 @@ class Scene final : public Renderer {
     ComPtr<ID3D11Buffer> constants;
     ComPtr<ID3D11RenderTargetView> target;
     Loopback audio;
+    fluid::Solver fluid;
 
     double Now() const {
         LARGE_INTEGER counter;
@@ -257,26 +218,37 @@ class Scene final : public Renderer {
         height = h;
         D3D11_VIEWPORT viewport = {0, 0, float(w), float(h), 0, 1};
         context->RSSetViewports(1, &viewport);
+        if (turbulence) fluid.Size(context.Get(),w,h);
         return S_OK;
     }
 
     HRESULT Draw() {
         const double now = Now();
-        stats.seconds += now - last;
+        const double elapsed = now - last;
+        stats.seconds += elapsed;
         last = now;
         if (target) {
-            const Constants data{float(width), float(height), float(stats.seconds), audio.Level(),
-                                 cursorX * width, cursorY * height, {}};
-            context->UpdateSubresource(constants.Get(), 0, nullptr, &data, 0, 0);
-            context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
-            if (starlight) context->DrawInstanced(3, particles::Count + 1, 0, 0);
-            else context->Draw(3, 0);
+            if (turbulence) {
+                TRY(fluid.Draw(device.Get(),context.Get(),target.Get(),elapsed,audio.Level()));
+            } else {
+                const Constants data{float(width), float(height), float(stats.seconds), audio.Level(),
+                                     cursorX * width, cursorY * height, {}};
+                context->UpdateSubresource(constants.Get(), 0, nullptr, &data, 0, 0);
+                context->OMSetRenderTargets(1, target.GetAddressOf(), nullptr);
+                if (starlight) context->DrawInstanced(3, particles::Count + 1, 0, 0);
+                else context->Draw(3, 0);
+            }
             HRESULT hr = chain->Present(0, 0);
             TRY(hr);
             if (hr == S_OK) ++stats.frames;
             else ++stats.dropped;
         }
 
+        if (turbulence && !fluid.Awake()) {
+            timer.Stop();
+            audio.Stop();
+            return S_OK;
+        }
         // Schedule against the absolute deadline. Skip missed intervals instead
         // of catching up, and leave Windows' global timer resolution unchanged.
         const double after = Now();
@@ -300,7 +272,7 @@ public:
     ~Scene() override { SetPlaying(false); }
 
     HRESULT Open(HWND hwnd, const wchar_t* path, const Options& config) override {
-        if (!hwnd || !path || !config.fps || config.fps > 60 ||
+        if (!hwnd || !path || !config.fps || config.fps > 240 ||
             config.scale < 25 || config.scale > 100) return E_INVALIDARG;
         window = hwnd;
         options = config;
@@ -313,13 +285,14 @@ public:
         if (!compile) return E_NOINTERFACE;
         ComPtr<ID3DBlob> vs, ps;
         starlight = lstrcmpiW(path, L":starlight") == 0;
+        turbulence = lstrcmpiW(path, L":turbulence") == 0;
         if (starlight) {
             constexpr SIZE_T length = sizeof(particles::shader)-1;
             TRY(Compile(compile, particles::shader, length, "vs_4_0", &vs, "VS"));
             TRY(Compile(compile, particles::shader, length, "ps_4_0", &ps, "PS"));
         } else {
             TRY(Compile(compile, triangle, sizeof(triangle)-1, "vs_4_0", &vs));
-            TRY(PixelShader(compile, path, &ps));
+            if (!turbulence) TRY(PixelShader(compile, path, &ps));
         }
 
         d3d.handle = LoadLibraryExW(L"d3d11.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -341,7 +314,8 @@ public:
         TRY(create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_SINGLETHREADED,
                    nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, &context));
         TRY(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex));
-        TRY(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel));
+        if (turbulence) TRY(fluid.Open(device.Get(),compile));
+        else TRY(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel));
         D3D11_BUFFER_DESC cb{};
         cb.ByteWidth = sizeof(Constants);
         cb.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
@@ -363,25 +337,40 @@ public:
         if (!enable) {
             timer.Stop();
             audio.Stop();
+            fluid.Leave();
             return S_OK;
         }
-        if (options.audio && FAILED(audio.Start(options.fps))) audio.Stop();
+        if (options.audio && (!turbulence || fluid.Awake()) && FAILED(audio.Start(options.fps))) audio.Stop();
         next = last = Now();
         HRESULT hr = Draw();
         if (FAILED(hr)) SetPlaying(false);
         return hr;
     }
-    void Resize() override { if (chain) Check(Size()); }
+    void Resize() override {
+        if (!chain) return;
+        Check(Size());
+        if (turbulence && playing) { last=next=Now(); Check(Draw()); }
+    }
     void Message(UINT id, WPARAM w, LPARAM) override {
         if (id == WM_TIMER && w == 1 && playing) Check(Draw());
     }
     void Mouse(UINT id, WPARAM, POINT p) override {
         // The host samples only unobstructed desktop input, at options.inputHz.
-        if (!playing || id != WM_MOUSEMOVE) return;
+        if (id == WM_MOUSELEAVE) { fluid.Leave(); return; }
+        if (!playing || (id != WM_MOUSEMOVE && id != WM_LBUTTONDOWN)) return;
         RECT r;
         if (GetClientRect(window, &r) && PtInRect(&r, p)) {
             cursorX = float(p.x) / r.right;
             cursorY = float(p.y) / r.bottom;
+            if (turbulence) {
+                const bool wake = !fluid.Awake();
+                fluid.Move(cursorX,cursorY,id == WM_LBUTTONDOWN);
+                if (wake) {
+                    if (options.audio && FAILED(audio.Start(options.fps))) audio.Stop();
+                    last=next=Now();
+                    Check(Draw());
+                }
+            }
         }
     }
     Statistics Stats() override { return stats; }

@@ -17,7 +17,7 @@ int selected = -1;
 constexpr const wchar_t* presets[] = {L":pendulum", L":turbulence", L":starlight", L":aurora"};
 constexpr const wchar_t* hints[] = {
     L"拖动摆球改变轨迹，点击时钟调节帧率",
-    L"在桌面空白处移动鼠标，观察涡流变化",
+    L"划过平静水面，拨动墨流，松手后涡流逐渐消散",
     L"移动鼠标，拨开漂浮的星屑",
     L"移动鼠标，体验山景视差"
 };
@@ -251,7 +251,7 @@ bool ReadNumber(int spin, unsigned& value, const wchar_t* message) {
 
 void Apply() {
     Options options;
-    if (!ReadNumber(IDC_FPS_SPIN,options.fps,L"场景帧率应在 1 至 60 帧/秒之间。") ||
+    if (!ReadNumber(IDC_FPS_SPIN,options.fps,L"场景帧率应在 1 至 240 帧/秒之间。") ||
         !ReadNumber(IDC_SCALE_SPIN,options.scale,L"渲染比例应在 25% 至 100% 之间。") ||
         !ReadNumber(IDC_INPUT_SPIN,options.inputHz,L"鼠标采样率应在 1 至 120 Hz 之间。")) return;
     options.audio = IsWindowEnabled(GetDlgItem(dialog,IDC_AUDIO)) &&
@@ -301,7 +301,7 @@ INT_PTR CALLBACK SettingsProc(HWND w, UINT msg, WPARAM a, LPARAM b) {
         SetHeadingFont();
         SendDlgItemMessageW(w,IDC_PATH,EM_SETLIMITTEXT,1023,0);
         SendDlgItemMessageW(w,IDC_PATH,EM_SETCUEBANNER,TRUE,LPARAM(L"拖入壁纸文件或文件夹，或粘贴本地路径"));
-        SendDlgItemMessageW(w,IDC_FPS_SPIN,UDM_SETRANGE32,1,60);
+        SendDlgItemMessageW(w,IDC_FPS_SPIN,UDM_SETRANGE32,1,240);
         SendDlgItemMessageW(w,IDC_SCALE_SPIN,UDM_SETRANGE32,25,100);
         SendDlgItemMessageW(w,IDC_INPUT_SPIN,UDM_SETRANGE32,1,120);
         for (int id = IDC_FPS; id <= IDC_INPUT; ++id)
