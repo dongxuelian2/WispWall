@@ -1,0 +1,751 @@
+#include "ui.h"
+#include "coverage.h"
+#include "desktop.h"
+#include "login.h"
+#include <shellapi.h>
+#include <shobjidl.h>
+#include <wtsapi32.h>
+#include <oleacc.h>
+#include <roapi.h>
+#include <strsafe.h>
+#include <wrl/client.h>
+#include <cwchar>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+constexpr wchar_t controlClass[] = L"WispWall.Control.1", wallClass[] = L"WispWall.Surface";
+constexpr UINT trayEvent = WM_APP+1, inspect = WM_APP+2, retry = WM_APP+3, failure = WM_APP+4;
+constexpr UINT refreshTimer = 1, retryTimer = 2;
+constexpr unsigned limit = 32;
+HINSTANCE instance;
+HWND control;
+UINT taskbar;
+bool manual, locked, off, suspended, global, watching, input, pending, busy, shuttingDown;
+unsigned count;
+HWINEVENTHOOK hooks[7];
+HPOWERNOTIFY power;
+enum class Action : unsigned { Settings, Play, Pause, Resume, Stop, Status, Restore };
+struct Request {
+    Action action = Action::Settings;
+    unsigned monitor = 1;
+    Options options;
+    bool globalPause = false;
+    wchar_t path[1024]{};
+};
+
+struct Screen {
+    HMONITOR monitor;
+    wchar_t device[CCHDEVICENAME];
+    RECT bounds;
+};
+Screen screens[limit];
+
+struct Slot;
+Slot *pressed, *hovered;
+
+struct Slot {
+    wchar_t device[CCHDEVICENAME]{};
+    Source source;
+    Options options{0,0,0,false}; // inactive slots stay in zero-initialized storage
+    HWND window = nullptr;
+    Renderer* renderer = nullptr;
+    bool covered = false, playing = false;
+    LONGLONG mouseTime = 0;
+
+    bool Active() const { return source.kind != Kind::None; }
+    bool Interactive() const {
+        return playing && (source.kind == Kind::Scene || source.kind == Kind::Pendulum ||
+                           source.kind == Kind::Web || source.kind == Kind::Elements);
+    }
+    void Detach() {
+        if (hovered == this) hovered = nullptr;
+        if (pressed == this) pressed = nullptr;
+        auto old = renderer;
+        renderer = nullptr;
+        playing = false;
+        if (window) SetWindowLongPtrW(window,GWLP_USERDATA,0);
+        delete old;
+        DestroyWallpaperWindow(window);
+        window = nullptr;
+    }
+    void Clear() {
+        Detach();
+        *this = {};
+    }
+    HRESULT Start(HMONITOR monitor) {
+        if (renderer) return S_OK;
+        window = CreateWallpaperWindow(wallClass,instance,monitor);
+        if (!window) return HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE);
+        switch (source.kind) {
+        case Kind::Video: renderer = CreateVideo(); break;
+        case Kind::Animation: renderer = CreateAnimation(); break;
+        case Kind::Web: renderer = CreateWeb(); break;
+        case Kind::Scene: renderer = CreateScene(); break;
+        case Kind::Pendulum: renderer = CreatePendulum(); break;
+        case Kind::Elements: renderer = CreateElements(); break;
+        default: return E_INVALIDARG;
+        }
+        if (!renderer) return E_NOTIMPL;
+        HRESULT hr = renderer->Open(window,source.path,options);
+        if (FAILED(hr)) return hr;
+        SetWindowLongPtrW(window,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(this));
+        ShowWindow(window,SW_SHOWNOACTIVATE);
+        return S_OK;
+    }
+};
+Slot slots[limit];
+
+BOOL CALLBACK Collect(HMONITOR monitor, HDC, LPRECT, LPARAM) {
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor,&info)) {
+        unsigned i = count++;
+        if ((info.dwFlags & MONITORINFOF_PRIMARY) && i) {
+            for (unsigned j=i; j>0; --j) screens[j] = screens[j-1];
+            i = 0;
+        }
+        screens[i].monitor = monitor;
+        screens[i].bounds = info.rcMonitor;
+        StringCchCopyW(screens[i].device,CCHDEVICENAME,info.szDevice);
+    }
+    return count < limit;
+}
+Screen* FindScreen(const Slot& slot) {
+    for (unsigned i=0; i<count; ++i)
+        if (!lstrcmpiW(screens[i].device,slot.device)) return &screens[i];
+    return nullptr;
+}
+Slot* FindSlot(const Screen& screen) {
+    for (auto& slot : slots)
+        if (slot.Active() && !lstrcmpiW(screen.device,slot.device)) return &slot;
+    return nullptr;
+}
+bool Any() {
+    for (auto& slot : slots) if (slot.Active()) return true;
+    return false;
+}
+bool Blocked() { return manual || off || locked || suspended; }
+
+void Tray(DWORD command, const wchar_t* info = nullptr) {
+    NOTIFYICONDATAW data{};
+    data.cbSize = sizeof(data);
+    data.hWnd = control;
+    data.uID = 1;
+    data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    data.uCallbackMessage = trayEvent;
+    data.hIcon = AppIcon();
+    StringCchCopyW(data.szTip,ARRAYSIZE(data.szTip),manual ? L"WispWall · 已暂停" : L"WispWall · 壁纸设置");
+    if (info) {
+        data.uFlags |= NIF_INFO;
+        data.dwInfoFlags = NIIF_WARNING;
+        StringCchCopyW(data.szInfoTitle,ARRAYSIZE(data.szInfoTitle),L"WispWall");
+        StringCchCopyW(data.szInfo,ARRAYSIZE(data.szInfo),info);
+    }
+    Shell_NotifyIconW(command,&data);
+}
+bool Warn(const wchar_t* text) {
+    MessageBoxW(control,text,L"WispWall",MB_OK | MB_ICONWARNING | MB_SETFOREGROUND);
+    return false;
+}
+void Failed(Slot& slot, HRESULT hr) {
+    wchar_t message[256];
+    StringCchPrintfW(message,ARRAYSIZE(message),L"%ls 无法加载壁纸 (0x%08lX)。%ls",slot.device,DWORD(hr),
+        slot.source.kind == Kind::Web ? L"请检查 WebView2 运行时、加载器和网页路径。" :
+        slot.source.kind == Kind::Video ? L"请检查视频格式和系统媒体解码器。" :
+        L"请检查文件、显卡驱动和着色器。");
+    slot.Clear();
+    if (Any()) Tray(NIM_MODIFY,message);
+    else { Warn(message); if (!SettingsOpen()) PostQuitMessage(1); }
+    SyncSettings();
+}
+
+LRESULT CALLBACK Surface(HWND w, UINT msg, WPARAM a, LPARAM b) {
+    auto slot = reinterpret_cast<Slot*>(GetWindowLongPtrW(w,GWLP_USERDATA));
+    if (msg == WM_NCHITTEST) return HTTRANSPARENT;
+    if (msg == WM_ERASEBKGND) return 1;
+    if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (slot) {
+        if (msg == WM_NCDESTROY) {
+            slot->window = nullptr;
+            SetWindowLongPtrW(w,GWLP_USERDATA,0);
+            PostMessageW(control,retry,0,0);
+        } else if (msg == WM_RENDER_ERROR) {
+            PostMessageW(control,failure,a,reinterpret_cast<LPARAM>(w));
+            return 0;
+        } else if (slot->renderer) {
+            if (msg == WM_SIZE) slot->renderer->Resize();
+            if (msg == WM_TIMER || (msg >= WM_APP+100 && msg < WM_APP+200)) {
+                slot->renderer->Message(msg,a,b);
+                return 0;
+            }
+            if (msg == WM_PAINT) {
+                PAINTSTRUCT ps{};
+                HDC dc = BeginPaint(w,&ps);
+                if (slot->playing) slot->renderer->Paint(dc);
+                EndPaint(w,&ps);
+                return 0;
+            }
+        }
+    }
+    return DefWindowProcW(w,msg,a,b);
+}
+
+// Passive raw input leaves Explorer in charge of hit testing, box selection,
+// drag/drop and context menus. No mouse hook, cursor polling or input injection.
+HWND desktopList;
+ComPtr<IAccessible> desktopIcons;
+POINT lastPoint;
+bool Blank(POINT p) {
+    HWND hit = WindowFromPoint(p);
+    wchar_t name[64];
+    if (!hit || !GetClassNameW(hit,name,ARRAYSIZE(name))) return false;
+    DWORD shell = 0, pid = 0;
+    GetWindowThreadProcessId(GetShellWindow(),&shell);
+    GetWindowThreadProcessId(hit,&pid);
+    if (!shell || pid != shell) return false;
+    if (!lstrcmpW(name,L"WorkerW") || !lstrcmpW(name,L"Progman") ||
+        !lstrcmpW(name,L"SHELLDLL_DefView")) return true;
+    if (lstrcmpW(name,L"SysListView32")) return false;
+    HWND parent = GetParent(hit);
+    if (!GetClassNameW(parent,name,ARRAYSIZE(name)) || lstrcmpW(name,L"SHELLDLL_DefView")) return false;
+    if (desktopList != hit || !desktopIcons) {
+        desktopIcons.Reset();
+        desktopList = hit;
+        if (FAILED(AccessibleObjectFromWindow(hit,OBJID_CLIENT,IID_PPV_ARGS(&desktopIcons))) ||
+            !desktopIcons) return false;
+    }
+    VARIANT child{};
+    auto icons = desktopIcons;
+    HRESULT hr = icons->accHitTest(p.x,p.y,&child);
+    bool blank = hr == S_OK && child.vt == VT_I4 && child.lVal == CHILDID_SELF;
+    VariantClear(&child);
+    if (FAILED(hr)) desktopIcons.Reset();
+    return blank;
+}
+
+void RawMouse(HRAWINPUT handle) {
+    RAWINPUT raw{};
+    UINT bytes = sizeof(raw);
+    if (GetRawInputData(handle,RID_INPUT,&raw,&bytes,sizeof(RAWINPUTHEADER)) == UINT(-1) ||
+        raw.header.dwType != RIM_TYPEMOUSE) return;
+    USHORT flags = raw.data.mouse.usButtonFlags;
+    POINT p;
+    if (!GetCursorPos(&p)) return;
+    HMONITOR monitor = MonitorFromPoint(p,MONITOR_DEFAULTTONULL);
+    Slot* target = nullptr;
+    for (auto& slot : slots) if (slot.Interactive()) {
+        auto screen = FindScreen(slot);
+        if (screen && screen->monitor == monitor) { target = &slot; break; }
+    }
+    if (target && !flags) {
+        LARGE_INTEGER now, hz;
+        QueryPerformanceCounter(&now);
+        QueryPerformanceFrequency(&hz);
+        if ((now.QuadPart-target->mouseTime)*target->options.inputHz < hz.QuadPart) return;
+        target->mouseTime = now.QuadPart;
+    }
+    if (target && ((pressed && pressed != target) || !Blank(p) ||
+                   !target->Interactive() || !ScreenToClient(target->window,&p))) target = nullptr;
+    if (hovered != target) {
+        if (hovered && hovered->Interactive())
+            hovered->renderer->Mouse(WM_MOUSELEAVE,0,lastPoint);
+        hovered = target;
+    }
+    if (pressed && (flags & RI_MOUSE_LEFT_BUTTON_UP)) {
+        if (pressed->Interactive()) pressed->renderer->Mouse(WM_LBUTTONUP,0,target ? p : lastPoint);
+        pressed = nullptr;
+    } else if (target) {
+        if (flags & RI_MOUSE_LEFT_BUTTON_DOWN) {
+            pressed = target;
+            target->renderer->Mouse(WM_LBUTTONDOWN,MK_LBUTTON,p);
+        } else if (flags & RI_MOUSE_WHEEL) {
+            target->renderer->Mouse(WM_MOUSEWHEEL,MAKEWPARAM(0,raw.data.mouse.usButtonData),p);
+        } else if (!flags && (pressed || !(GetAsyncKeyState(VK_LBUTTON) & 0x8000))) {
+            target->renderer->Mouse(WM_MOUSEMOVE,pressed ? MK_LBUTTON : 0,p);
+        }
+        lastPoint = p;
+    }
+}
+
+void UpdateInput() {
+    bool needed = false;
+    for (auto& slot : slots) if (slot.Interactive()) needed = true;
+    if (pressed && !pressed->Interactive()) pressed = nullptr;
+    if (hovered && !hovered->Interactive()) hovered = nullptr;
+    if (!needed) {
+        desktopIcons.Reset();
+        desktopList = nullptr;
+    }
+    if (needed == input) return;
+    RAWINPUTDEVICE mouse{1,2,DWORD(needed ? RIDEV_INPUTSINK : RIDEV_REMOVE),needed ? control : nullptr};
+    if (RegisterRawInputDevices(&mouse,1,sizeof(mouse))) input = needed;
+}
+
+void RefreshLater(UINT ms = 130) {
+    if (!pending && !shuttingDown) pending = SetTimer(control,refreshTimer,ms,nullptr) != 0;
+}
+void CALLBACK Changed(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LONG child, DWORD, DWORD) {
+    if (pending || Blocked() || shuttingDown) return;
+    if (event >= EVENT_OBJECT_CREATE && (object != OBJID_WINDOW || child != CHILDID_SELF ||
+        !w || (GetWindowLongW(w,GWL_STYLE) & WS_CHILD))) return;
+    RefreshLater();
+}
+void Watch() {
+    if (watching) return;
+    watching = true;
+    Tray(NIM_ADD);
+    WTSRegisterSessionNotification(control,NOTIFY_FOR_THIS_SESSION);
+    power = RegisterPowerSettingNotification(control,&GUID_SESSION_DISPLAY_STATUS,DEVICE_NOTIFY_WINDOW_HANDLE);
+    constexpr DWORD ranges[][2] = {
+        {EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND},
+        {EVENT_SYSTEM_MOVESIZEEND,EVENT_SYSTEM_MOVESIZEEND},
+        {EVENT_SYSTEM_MINIMIZESTART,EVENT_SYSTEM_MINIMIZEEND},
+        {EVENT_OBJECT_DESTROY,EVENT_OBJECT_HIDE},
+        {EVENT_OBJECT_LOCATIONCHANGE,EVENT_OBJECT_LOCATIONCHANGE},
+        {EVENT_OBJECT_CLOAKED,EVENT_OBJECT_UNCLOAKED},
+        {EVENT_SYSTEM_DESKTOPSWITCH,EVENT_SYSTEM_DESKTOPSWITCH}
+    };
+    for (unsigned i=0; i<ARRAYSIZE(ranges); ++i)
+        hooks[i] = SetWinEventHook(ranges[i][0],ranges[i][1],nullptr,Changed,0,0,
+                                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+}
+
+// Coverage events are coalesced. No repeating visibility probe is installed.
+void Refresh(bool layout = false) {
+    if (busy || shuttingDown) { RefreshLater(); return; }
+    busy = true;
+    if (layout) {
+        count = 0;
+        EnumDisplayMonitors(nullptr,nullptr,Collect,0);
+    }
+    bool anyCovered = false, retryShell = false;
+    for (auto& slot : slots) if (slot.Active()) {
+        auto screen = FindScreen(slot);
+        if (!screen || (slot.renderer && (!slot.window ||
+            ((layout || !WallpaperAttached(slot.window)) &&
+             !PositionWallpaperWindow(slot.window,screen->monitor))))) slot.Detach();
+        if (!screen) continue;
+        if (!Blocked()) slot.covered = IsMonitorCovered(screen->monitor);
+        anyCovered |= slot.covered;
+    }
+    for (auto& slot : slots) if (slot.Active()) {
+        auto screen = FindScreen(slot);
+        if (!screen) continue;
+        bool run = !(Blocked() || slot.covered || (global && anyCovered));
+        if (run && !slot.renderer) {
+            HRESULT hr = slot.Start(screen->monitor);
+            if (hr == HRESULT_FROM_WIN32(ERROR_INVALID_WINDOW_HANDLE)) {
+                slot.Detach();
+                retryShell = true;
+                continue;
+            }
+            if (FAILED(hr)) { Failed(slot,hr); continue; }
+        }
+        if (slot.playing != run) {
+            HRESULT hr = slot.renderer->SetPlaying(run);
+            if (FAILED(hr)) { Failed(slot,hr); continue; }
+            slot.playing = run;
+        }
+    }
+    if (retryShell) SetTimer(control,retryTimer,2000,nullptr);
+    UpdateInput();
+    busy = false;
+}
+
+HRESULT SetImage(const Source& src, unsigned monitor) {
+    ComPtr<IDesktopWallpaper> desktop;
+    HRESULT hr = CoCreateInstance(CLSID_DesktopWallpaper,nullptr,CLSCTX_ALL,IID_PPV_ARGS(&desktop));
+    if (FAILED(hr)) return hr;
+    if (!monitor) return desktop->SetWallpaper(nullptr,src.path);
+    UINT n = 0;
+    hr = desktop->GetMonitorDevicePathCount(&n);
+    if (FAILED(hr)) return hr;
+    for (UINT i=0; i<n; ++i) {
+        LPWSTR device = nullptr;
+        if (FAILED(desktop->GetMonitorDevicePathAt(i,&device))) continue;
+        RECT r;
+        bool match = SUCCEEDED(desktop->GetMonitorRECT(device,&r)) && EqualRect(&r,&screens[monitor-1].bounds);
+        if (match) hr = desktop->SetWallpaper(device,src.path);
+        CoTaskMemFree(device);
+        if (match) return hr;
+    }
+    return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}
+} // namespace
+
+bool StartsAtLogin() { return login::Enabled(); }
+
+static bool RememberDesktop() {
+    login::Saved rows[limit]{};
+    unsigned n=0;
+    for (auto& s : slots) if (s.Active()) {
+        auto& r=rows[n++];
+        StringCchCopyW(r.device,ARRAYSIZE(r.device),s.device);
+        StringCchCopyW(r.path,ARRAYSIZE(r.path),s.source.path);
+        r.fps=s.options.fps;
+        r.scale=s.options.scale;
+        r.input=s.options.inputHz;
+        r.audio=s.options.audio;
+        r.global=global;
+    }
+    return login::Write(rows,n);
+}
+bool StartAtLogin(bool enabled) {
+    if (enabled && !RememberDesktop()) return false;
+    return login::Toggle(enabled);
+}
+static void RememberIfEnabled() {
+    if (StartsAtLogin() && !RememberDesktop()) Tray(NIM_MODIFY,L"无法保存登录恢复设置。");
+}
+static void RestoreDesktop() {
+    login::Saved rows[limit]{};
+    unsigned n=login::Read(rows,limit);
+    for (unsigned i=0;i<n;++i) {
+        const auto& r=rows[i];
+        if (!login::Valid(r)) continue;
+        Source src{};
+        if (ResolveSource(r.path,src) || src.kind==Kind::Image) continue;
+        for (unsigned j=0;j<count;++j) {
+            if (lstrcmpiW(screens[j].device,r.device)) continue;
+            Slot& slot=slots[j];
+            StringCchCopyW(slot.device,ARRAYSIZE(slot.device),r.device);
+            slot.source=src;
+            slot.options={r.fps,r.scale,r.input,r.audio!=0};
+            global=r.global!=0;
+        }
+    }
+    if (!Any()) { PostQuitMessage(0); return; }
+    Watch();
+    Refresh();
+}
+
+bool ReadOptions(unsigned m, Source& src, Options& options, bool& globalPause) {
+    globalPause = global;
+    if (m > count || !count) return false;
+    Slot* slot = FindSlot(screens[m ? m-1 : 0]);
+    if (!slot) return false;
+    src = slot->source;
+    options = slot->options;
+    return true;
+}
+
+bool ApplySource(unsigned monitor, const wchar_t* inputPath, const Options& options, bool globalPause) {
+    if (busy || shuttingDown) return false;
+    if (monitor > count || !count) return Warn(L"找不到目标显示器。");
+    if (!options.fps || options.fps > 240 || options.scale < 25 || options.scale > 100 ||
+        !options.inputHz || options.inputHz > 120) return Warn(L"场景参数超出范围。");
+    Source src;
+    if (const auto problem = ResolveSource(inputPath,src)) return Warn(problem);
+    busy = true;
+    if (src.kind == Kind::Image && FAILED(SetImage(src,monitor))) {
+        busy = false;
+        return Warn(L"Windows 无法设置此图片，请检查图片格式和系统个性化设置。");
+    }
+    if (!monitor) for (auto& slot : slots) slot.Clear();
+    for (unsigned i=0; i<count; ++i) {
+        if (monitor && monitor != i+1) continue;
+        auto slot = FindSlot(screens[i]);
+        if (slot) slot->Clear();
+        if (src.kind == Kind::Image) continue;
+        if (!slot) for (auto& candidate : slots) {
+            if (!candidate.Active()) { slot = &candidate; break; }
+        }
+        if (!slot) { busy = false; return Warn(L"已达到显示器数量上限。"); }
+        StringCchCopyW(slot->device,CCHDEVICENAME,screens[i].device);
+        slot->source = src;
+        slot->options = options;
+    }
+    global = globalPause;
+    manual = false;
+    if (Any()) Watch();
+    busy = false;
+    if (Any()) {
+        Tray(NIM_MODIFY);
+        Refresh();
+    } else if (!SettingsOpen()) PostQuitMessage(0);
+    RememberIfEnabled();
+    return true;
+}
+
+void StopUsing(const wchar_t* path) {
+    if (busy || shuttingDown) return;
+    busy = true;
+    for (auto& slot : slots)
+        if (slot.Active() && !lstrcmpiW(slot.source.path,path)) slot.Clear();
+    busy = false;
+    Refresh();
+    RememberIfEnabled();
+}
+
+void SettingsClosed() {
+    if (!Any() && !shuttingDown) PostQuitMessage(0);
+}
+
+namespace {
+bool Dispatch(const Request& request) {
+    if (busy || shuttingDown) return false;
+    switch (request.action) {
+    case Action::Settings: ShowSettings(control); return true;
+    case Action::Play: {
+        bool ok = ApplySource(request.monitor,request.path,request.options,request.globalPause);
+        if (ok) SyncSettings();
+        return ok;
+    }
+    case Action::Pause:
+    case Action::Resume:
+        manual = request.action == Action::Pause;
+        Tray(NIM_MODIFY);
+        Refresh();
+        return true;
+    case Action::Stop:
+        if (request.monitor > count) return false;
+        if (request.monitor) {
+            auto slot = FindSlot(screens[request.monitor-1]);
+            if (slot) slot->Clear();
+            RememberIfEnabled();
+            if (Any() || SettingsOpen()) { Refresh(); SyncSettings(); return true; }
+        }
+        PostQuitMessage(0);
+        return true;
+    default: return false;
+    }
+}
+
+void Menu() {
+    HMENU menu = CreatePopupMenu();
+    AppendMenuW(menu,MF_STRING,1,L"打开壁纸库…");
+    AppendMenuW(menu,MF_STRING | (StartsAtLogin() ? MF_CHECKED : 0),5,L"开机自启动");
+    AppendMenuW(menu,MF_STRING,2,manual ? L"继续播放" : L"暂停全部");
+    AppendMenuW(menu,MF_STRING | (global ? MF_CHECKED : 0),3,L"任一屏幕遮挡时全部暂停");
+    AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
+    AppendMenuW(menu,MF_STRING,4,L"退出并还原桌面");
+    POINT point;
+    GetCursorPos(&point);
+    SetForegroundWindow(control);
+    UINT id = TrackPopupMenu(menu,TPM_RETURNCMD | TPM_RIGHTBUTTON,point.x,point.y,0,control,nullptr);
+    DestroyMenu(menu);
+    PostMessageW(control,WM_NULL,0,0);
+    if (id == 1) ShowSettings(control);
+    if (id == 2) { manual = !manual; Tray(NIM_MODIFY); Refresh(); }
+    if (id == 3) { global = !global; Refresh(); RememberIfEnabled(); SyncSettings(); }
+    if (id == 4) PostQuitMessage(0);
+    if (id == 5) {
+        if(!StartAtLogin(!StartsAtLogin())) Warn(L"无法更改当前用户的启动设置。");
+        SyncSettings();
+    }
+}
+void Report() {
+    wchar_t info[4096]{}, line[128];
+    for (unsigned i=0; i<count; ++i) if (auto slot = FindSlot(screens[i])) {
+        Statistics s = slot->renderer ? slot->renderer->Stats() : Statistics{};
+        const wchar_t* state = manual ? L"paused" : locked ? L"locked" :
+            (off || suspended) ? L"sleep" : slot->covered ? L"covered" :
+            slot->playing ? L"playing" : global ? L"global-pause" : L"waiting";
+        StringCchPrintfW(line,ARRAYSIZE(line),L"monitor=%u state=%ls frames=%llu dropped=%llu seconds=%.3f\r\n",
+                         i+1,state,s.frames,s.dropped,s.seconds);
+        StringCchCatW(info,ARRAYSIZE(info),line);
+    }
+    SetWindowTextW(control,*info ? info : L"idle\r\n");
+}
+
+LRESULT CALLBACK Control(HWND w, UINT msg, WPARAM a, LPARAM b) {
+    if (taskbar && msg == taskbar) {
+        if (watching) Tray(NIM_ADD);
+        PostMessageW(w,retry,0,0);
+        return 0;
+    }
+    switch (msg) {
+    case trayEvent:
+        if (b == WM_RBUTTONUP) Menu();
+        if (b == WM_LBUTTONUP) ShowSettings(w);
+        return 0;
+    case WM_COPYDATA: {
+        auto data = reinterpret_cast<COPYDATASTRUCT*>(b);
+        if (!data || data->dwData != 1 || data->cbData != sizeof(Request) || !data->lpData) return FALSE;
+        Request r;
+        CopyMemory(&r,data->lpData,sizeof(r));
+        r.path[ARRAYSIZE(r.path)-1] = 0;
+        return Dispatch(r);
+    }
+    case inspect:
+        if (busy) return FALSE;
+        Report();
+        return TRUE;
+    case WM_WTSSESSION_CHANGE:
+        if (a == WTS_SESSION_LOCK || a == WTS_CONSOLE_DISCONNECT || a == WTS_REMOTE_DISCONNECT) locked = true;
+        else if (a == WTS_SESSION_UNLOCK || a == WTS_CONSOLE_CONNECT || a == WTS_REMOTE_CONNECT) locked = false;
+        Refresh();
+        return 0;
+    case WM_POWERBROADCAST:
+        if (a == PBT_APMSUSPEND) suspended = true;
+        else if (a == PBT_APMRESUMEAUTOMATIC || a == PBT_APMRESUMESUSPEND) suspended = false;
+        else if (a == PBT_POWERSETTINGCHANGE && b) {
+            auto change = reinterpret_cast<POWERBROADCAST_SETTING*>(b);
+            if (change->PowerSetting == GUID_SESSION_DISPLAY_STATUS && change->DataLength == sizeof(DWORD))
+                off = !change->Data[0];
+        }
+        Refresh();
+        return TRUE;
+    case WM_DISPLAYCHANGE:
+    case WM_SETTINGCHANGE:
+    case retry:
+        SetTimer(w,retryTimer,400,nullptr);
+        return 0;
+    case WM_TIMER:
+        KillTimer(w,a);
+        if (a == refreshTimer) { pending = false; Refresh(); }
+        if (a == retryTimer) {
+            if (busy) SetTimer(w,retryTimer,400,nullptr);
+            else Refresh(true);
+        }
+        return 0;
+    case failure:
+        for (auto& slot : slots) if (slot.window && slot.window == reinterpret_cast<HWND>(b)) {
+            Failed(slot,(HRESULT)a);
+            UpdateInput();
+            break;
+        }
+        return 0;
+    case WM_INPUT:
+        if (!busy && input) RawMouse(reinterpret_cast<HRAWINPUT>(b));
+        break;
+    case WM_CLOSE:
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(w,msg,a,b);
+}
+
+void Print(const wchar_t* value) {
+    HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (output && output != INVALID_HANDLE_VALUE) {
+        char utf8[16384];
+        int n = WideCharToMultiByte(CP_UTF8,0,value,-1,utf8,sizeof(utf8),nullptr,nullptr);
+        DWORD written;
+        if (n && WriteFile(output,utf8,n-1,&written,nullptr)) return;
+    }
+    MessageBoxW(nullptr,value,L"WispWall",MB_OK);
+}
+
+bool Parse(int argc, wchar_t** argv, Request& r) {
+    bool monitor = false;
+    for (int i=1; i<argc; ++i) {
+        auto arg = argv[i];
+        if (!lstrcmpW(arg,L"--all")) { r.monitor = 0; monitor = true; }
+        else if (!lstrcmpW(arg,L"--audio")) r.options.audio = true;
+        else if (!lstrcmpW(arg,L"--global-pause")) r.globalPause = true;
+        else if (!lstrcmpW(arg,L"--monitor") || !lstrcmpW(arg,L"--fps") ||
+                 !lstrcmpW(arg,L"--scale") || !lstrcmpW(arg,L"--input-hz")) {
+            if (++i == argc) return false;
+            wchar_t* end;
+            auto n = wcstoul(argv[i],&end,10);
+            if (*end || !n || n > 240) return false;
+            if (!lstrcmpW(arg,L"--monitor")) { r.monitor = n; monitor = true; }
+            else if (!lstrcmpW(arg,L"--fps")) r.options.fps = n;
+            else if (!lstrcmpW(arg,L"--scale")) r.options.scale = n;
+            else r.options.inputHz = n;
+        } else if (r.action != Action::Settings) return false;
+        else if (!lstrcmpW(arg,L"--pause")) r.action = Action::Pause;
+        else if (!lstrcmpW(arg,L"--resume")) r.action = Action::Resume;
+        else if (!lstrcmpW(arg,L"--restore") && argc==2) r.action = Action::Restore;
+        else if (!lstrcmpW(arg,L"--stop")) r.action = Action::Stop;
+        else if (!lstrcmpW(arg,L"--status")) r.action = Action::Status;
+        else if (*arg != L'-') {
+            r.action = Action::Play;
+            if (*arg == L':') {
+                if (FAILED(StringCchCopyW(r.path,ARRAYSIZE(r.path),arg))) return false;
+            } else {
+                DWORD n = GetFullPathNameW(arg,ARRAYSIZE(r.path),r.path,nullptr);
+                if (!n || n >= ARRAYSIZE(r.path)) return false;
+            }
+        } else return false;
+    }
+    if (r.action == Action::Stop && !monitor) r.monitor = 0;
+    return (r.action != Action::Settings || argc == 1) &&
+           (!monitor || r.action == Action::Play || r.action == Action::Stop);
+}
+
+int Forward(HWND w, Request& r) {
+    DWORD_PTR result = 0;
+    if (r.action == Action::Status) {
+        wchar_t status[4096];
+        if (!SendMessageTimeoutW(w,inspect,0,0,SMTO_ABORTIFHUNG,2000,&result) || !result ||
+            !GetWindowTextW(w,status,ARRAYSIZE(status))) return 1;
+        Print(status);
+        return 0;
+    }
+    COPYDATASTRUCT data{1,sizeof(r),&r};
+    return SendMessageTimeoutW(w,WM_COPYDATA,0,reinterpret_cast<LPARAM>(&data),
+                               SMTO_ABORTIFHUNG,10000,&result) && result ? 0 : 1;
+}
+
+int Run(Request& r) {
+    WNDCLASSW wc{};
+    wc.hInstance = instance;
+    wc.lpfnWndProc = Surface;
+    wc.lpszClassName = wallClass;
+    if (!RegisterClassW(&wc)) return 1;
+    wc.lpfnWndProc = Control;
+    wc.lpszClassName = controlClass;
+    if (!RegisterClassW(&wc)) return 1;
+    taskbar = RegisterWindowMessageW(L"TaskbarCreated");
+    control = CreateWindowExW(WS_EX_TOOLWINDOW,controlClass,L"",WS_POPUP,0,0,0,0,
+                              nullptr,nullptr,instance,nullptr);
+    if (!control) return 1;
+    EnumDisplayMonitors(nullptr,nullptr,Collect,0);
+    if (r.action==Action::Restore) RestoreDesktop();
+    else if (!Dispatch(r)) return 1;
+    MSG msg{};
+    while (GetMessageW(&msg,nullptr,0,0) > 0) {
+        if (FilterSettings(&msg)) continue;
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    shuttingDown = true;
+    CloseSettings();
+    for (auto hook : hooks) if (hook) UnhookWinEvent(hook);
+    if (power) UnregisterPowerSettingNotification(power);
+    if (watching) {
+        WTSUnRegisterSessionNotification(control);
+        Tray(NIM_DELETE);
+    }
+    for (auto& slot : slots) slot.Clear();
+    UpdateInput();
+    DestroyWindow(control);
+    return (int)msg.wParam;
+}
+} // namespace
+
+int WINAPI wWinMain(HINSTANCE module,HINSTANCE,LPWSTR,int) {
+    instance = module;
+    SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR);
+    int argc = 0;
+    auto argv = CommandLineToArgvW(GetCommandLineW(),&argc);
+    Request r;
+    if (!argv || !Parse(argc,argv,r)) {
+        Print(L"WispWall.exe [文件路径 | :pendulum | :turbulence | :starlight | :aurora | :elements | :matrix | :sunset]\r\n"
+              L"[--monitor N | --all] [--fps 1..240] [--scale 25..100] [--input-hz 1..120]\r\n"
+              L"[--global-pause] [--audio]\r\n\r\n"
+              L"WispWall.exe --status | --pause | --resume | --restore | --stop [--monitor N]\r\n");
+        return argc == 2 && !lstrcmpW(argv[1],L"--help") ? 0 : 2;
+    }
+    LocalFree(argv);
+    HANDLE single = CreateMutexW(nullptr,FALSE,L"Local\\WispWall.Instance.1");
+    if (!single) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (r.action==Action::Restore) return 0;
+        for (int i=0; i<40; ++i) {
+            if (auto existing = FindWindowW(controlClass,nullptr)) return Forward(existing,r);
+            Sleep(25);
+        }
+        return 1;
+    }
+    if (r.action == Action::Status) { Print(L"stopped\r\n"); return 0; }
+    if (r.action==Action::Restore) { if(!StartsAtLogin()) return 0; }
+    else if (r.action != Action::Play && r.action != Action::Settings) return 0;
+    if (FAILED(RoInitialize(RO_INIT_SINGLETHREADED))) return 1;
+    int result = Run(r);
+    RoUninitialize();
+    CloseHandle(single);
+    return result;
+}

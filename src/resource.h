@@ -1,0 +1,25 @@
+#pragma once
+#define IDI_WISP 101
+#define IDD_SETTINGS 102
+#define IDC_MONITOR 201
+#define IDC_SEARCH 202
+#define IDC_SORT 203
+#define IDC_UP 204
+#define IDC_DOWN 205
+#define IDC_REMOVE 206
+#define IDC_BROWSE 207
+#define IDC_RESTORE 208
+#define IDC_DEFAULTS 209
+#define IDC_FPS 210
+#define IDC_SCALE 211
+#define IDC_INPUT 212
+#define IDC_AUDIO 213
+#define IDC_GLOBAL 214
+#define IDC_UNDO 215
+#define IDC_FPS_SPIN 216
+#define IDC_SCALE_SPIN 217
+#define IDC_INPUT_SPIN 218
+#define IDC_STARTUP 219
+#define IDC_PREV 220
+#define IDC_NEXT 221
+#define IDC_CARD 300
