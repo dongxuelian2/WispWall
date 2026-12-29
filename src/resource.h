@@ -1,0 +1,22 @@
+#pragma once
+#define IDI_WISP 101
+#define IDD_SETTINGS 102
+#define IDC_HEADING 200
+#define IDC_MONITOR 201
+#define IDC_PENDULUM 202
+#define IDC_TURBULENCE 203
+#define IDC_STARLIGHT 204
+#define IDC_AURORA 205
+#define IDC_PATH 206
+#define IDC_BROWSE 207
+#define IDC_PERFORMANCE 208
+#define IDC_DEFAULTS 209
+#define IDC_FPS 210
+#define IDC_SCALE 211
+#define IDC_INPUT 212
+#define IDC_AUDIO 213
+#define IDC_GLOBAL 214
+#define IDC_HINT 215
+#define IDC_FPS_SPIN 216
+#define IDC_SCALE_SPIN 217
+#define IDC_INPUT_SPIN 218

@@ -1,42 +1,75 @@
 # WispWall
 
-WispWall 是一款面向 Windows 的轻量壁纸引擎，目标是让静态图片、循环视频和可交互场景共用一套桌面控制逻辑。每块屏幕按当前内容加载所需组件，桌面被完全遮挡时停止无效渲染。
+Windows 10 / 11 原生壁纸引擎。双击 **WispWall.exe**，选择显示器和场景，点「应用壁纸」。也可以把本地文件或已解压的壁纸文件夹拖进设置窗口。单击托盘图标重新打开设置，右键可暂停、继续或退出。
 
-**当前阶段**　项目初始化。以下是设计目标和验收计划，尚无可执行版本。
+设置静态图片会更改 Windows 背景。没有其他动态壁纸时，程序随即退出。动态壁纸则挂在桌面图标下方，退出后露出原来的背景。无需管理员权限，不添加开机启动项，不在下次启动时自动重放文件。
 
-## 运行方式
+## 内置场景
 
-| 壁纸类型 | 首批目标 | 资源策略 |
+| 名称 | 选择器 | 交互 |
 | --- | --- | --- |
-| 静态图 | JPEG、PNG、BMP | 交给 Windows 设置背景，单次应用后进程可退出 |
-| 循环视频 | 先验证 MP4 / H.264，再扩展 WebM 等格式 | 优先硬件解码，按源帧率呈现，暂停时同时停止解码和提交画面 |
-| 动图 | GIF、动画 WebP | 按帧延时调度，限制缓存，避免长动画占满内存 |
-| 交互网页 | 本地 HTML、Canvas、WebGL | 选中网页壁纸时才启动 WebView2，切走后释放实例 |
-| 实时场景 | 着色器、鼠标视差、音频响应 | 独立控制帧率、渲染分辨率和输入采样，音频采集默认关闭 |
+| 双摆 | `:pendulum` | 单击空白处冻结或继续，拖动摆球再松手可抛出。拖动时钟可移动面板，单击时钟展开帧率滑杆和读数 |
+| 湍流 | `:turbulence` | 移动鼠标改变流线。用解析涡流着色器近似流体运动 |
+| 星屑 | `:starlight` | 鼠标拨开 3,072 个粒子。GPU 一次实例化绘制插画和粒子 |
+| 极光 | `:aurora` | 不同深度的山脊、月亮和极光随鼠标产生视差 |
 
-导入第三方壁纸包时，先识别清单和实际资源。对可以直接播放的视频、图片和网页分别建立兼容性测试。依赖专有场景运行时的内容单独记录缺失能力，导入时不自动运行包内程序。
+默认场景每秒 24 帧，渲染宽高各为屏幕的 75%，鼠标采样上限 30 Hz。想保留双摆网页的默认流畅度，可选 **60 帧和 100%**。双摆使用每秒 180 步的四阶 Runge–Kutta 积分，保留一秒轨迹，物理步长不随渲染帧率变化。冻结后只需更新时钟。原生着色器可选系统播放音量响应，默认关闭，暂停后释放音频采集，不录制文件。
 
-## 桌面行为
+## 使用本地内容
 
-- 主屏运行全屏游戏时暂停该屏壁纸。副屏仍可独立播放，也可选择全局暂停。
-- 锁屏或显示器关闭时停止对应渲染。恢复后从暂停位置继续，避免追赶后台积累的帧。
-- 交互只作用于桌面空白区域，保留图标点击、框选、拖放和右键菜单。
-- 设置窗口按需打开。关闭后释放预览和界面资源。资源管理器重启后重新挂载壁纸。
-
-## 第一个里程碑
-
-在单屏上跑通本地 H.264 视频的完整流程。视频显示在桌面图标下方，循环播放，完全遮挡后停止解码与呈现，重新可见时恢复，退出后还原原有背景。用这条路径先验证桌面挂载、播放调度和退出清理。
-
-### 性能验收
-
-以同一台机器上的 Windows 原生静态桌面为对照，固定电源模式、显示器配置、视频素材和前台负载。每个场景预热 30 秒，采样 120 秒，重复三次。记录硬件、系统版本、驱动和解码方式。
-
-| 场景 | 关键指标 |
+| 类型 | 支持与限制 |
 | --- | --- |
-| 应用静态图后关闭界面 | 常驻进程数、私有工作集、CPU 唤醒次数 |
-| 1080p30 与 4K60 视频可见 | CPU、GPU 视频解码与 3D 引擎占用、显存、丢帧率、功耗 |
-| 完全遮挡、锁屏、关闭显示器 | 每秒解码帧数和提交帧数，稳定后目标均为 0 |
-| 前台游戏运行 | 对照游戏平均帧率、P99 帧时间和整机功耗，分别测试单屏与双屏 |
-| 恢复和反复切换壁纸 | 恢复首帧延迟、进程和句柄残留、内存与显存增长 |
+| 静态图 | JPEG、PNG、BMP 由 Windows 的 IDesktopWallpaper 设置 |
+| 视频 | 本地 MP4 / H.264 静音循环，按画面比例居中裁切。由 Media Foundation 调度解码和呈现，实际硬解取决于系统与驱动。M4V、MOV、MKV、WebM、AVI、WMV 还需相应系统解码器 |
+| 动图 | GIF 使用 WIC，动画 WebP 使用 libwebp。依照帧延时播放，透明部分为黑底。文件上限 128 MiB，画布总像素不超过 4096 × 2304，最多 30,000 帧，不缓存整条动画 |
+| 网页 | 本地 HTML、Canvas、WebGL，仅选中网页时启动 WebView2。网页自管帧率，默认静音。需要较新的 Microsoft Edge WebView2 Runtime 和随附的 WebView2Loader.dll |
+| 着色器 | Direct3D 11 像素着色器，见 `examples/ripple.hlsl`。入口 `main`，常量缓冲区 `b0` 依次为 `float2 resolution, float time, float audio, float2 mouse`。文件不超过 256 KiB，不支持外部 include |
 
-资源统计覆盖主进程、渲染器和子进程。另记桌面窗口管理器（DWM）的负载变化，避免把转移到系统合成器的开销漏掉。
+目录按 `wispwall.json`、`project.json` 的顺序查找清单。清单使用 UTF-8，最大 1 MiB。例如 `{"type":"video","file":"media/loop.mp4"}`。支持 `image`、`video`、`animation`、`web` 和 `shader`。程序校验相对路径和资源头，拒绝越界路径、网络路径、重解析点和包内可执行文件。专有 `scene.pkg`、材质及场景脚本需要原运行时，不在兼容范围内。
+
+**只打开可信的网页和着色器。** 网页可运行脚本并访问所在目录的资源。宿主限制导航、弹窗、下载、权限和外部资源请求，不提供系统级网络隔离。建议每个网页使用独立文件夹。通过桌面空白区转发鼠标移动、左键和滚轮，桌面图标、框选、拖放和右键菜单仍交给资源管理器，壁纸不会抢键盘焦点。
+
+## 命令行
+
+```powershell
+.\WispWall.exe :pendulum --fps 60 --scale 100 --input-hz 60
+.\WispWall.exe :turbulence --monitor 2 --fps 24 --scale 75
+.\WispWall.exe :starlight --all --global-pause
+.\WispWall.exe .\examples
+.\WispWall.exe "D:\Wallpapers\lake.mp4"
+.\WispWall.exe --status | Out-String
+.\WispWall.exe --pause
+.\WispWall.exe --resume
+.\WispWall.exe --stop --monitor 2
+.\WispWall.exe --stop
+```
+
+- 默认应用到主屏，即 `--monitor 1`。其余屏按设置窗口的顺序编号。`--all` 会替换所有屏幕的壁纸。再次启动通过同一会话的实例切换内容。
+- 场景帧率 `--fps` 可选 1–60，`--scale` 为 25–100，`--input-hz` 为 1–120。`--audio` 为着色器启用 WASAPI 回环采样。
+- 默认各屏独立检测工作区遮挡，`--global-pause` 改为任一活动屏被完全遮挡时全部暂停。`--pause` 和 `--resume` 控制全部屏幕。`--stop` 不带屏幕参数时退出程序。
+- `--status` 输出监视器编号、状态、帧数、丢帧计数和时间。视频帧计数可能随循环归零，网页只报告累计可见运行时间。`covered` 表示工作区被遮挡，若启动时已被遮挡则延迟创建渲染器。
+
+## 调度和边界
+
+- 单个 Win32 消息循环管理托盘和各屏幕。设置窗口关闭即释放预览。显示器、会话和前台窗口变化由系统事件驱动，不常驻轮询桌面。原生场景用单次定时器，暂停时取消计时，不修改全局计时分辨率。
+- 多窗口拼合可触发完全遮挡。对不规则区域、透明、特殊工具窗和复杂分区采用保守判断，可能多播放一段时间。系统报告锁屏、会话断开、熄屏或睡眠时全局暂停。单个外接屏通过物理按键断电且系统仍报告在线时，无法单独感知。
+- 短时暂停保留已创建的渲染资源和播放位置，恢复时不补算后台时间。切换内容或退出会销毁旧窗口和对应后端。Explorer 重启后尝试重新挂载，重新创建的实例从头播放。桌面层依赖 Explorer 的非公开窗口结构，其他 Shell 及未来 Windows 构建可能不兼容。
+
+## 构建与校验
+
+在 Windows x64 使用 LLVM-MinGW、CMake 3.24+ 和 Ninja。首次配置下载固定版本并校验 SHA-256。仅构建主程序可加 `-DBUILD_TESTING=OFF`。
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_RC_COMPILER=x86_64-w64-mingw32-windres -DCMAKE_BUILD_TYPE=Release
+cmake --build build --parallel
+ctest --test-dir build --output-on-failure
+.\package.ps1 -Build build
+```
+
+- 离线配置可指定 `-DFETCHCONTENT_SOURCE_DIR_WISP_WEBP=解压后的libwebp目录` 和 `-DWISPWALL_WEBVIEW2_PACKAGE=本地nupkg路径`。`WISPWALL_WEBP` 和 `WISPWALL_WEB` 可按需关闭。打包脚本面向完整版 LLVM-MinGW x64。
+- `tests/compare.ps1` 用给定双摆 HTML 生成带帧计数的临时副本，对照原生场景并记录进程树。`benchmark.exe <PID> <秒数>` 输出 CPU、私有工作集、提交量、线程、句柄、GPU 引擎、显存与 DWM 数据。采不到的列标记为 NA。
+- `sample.exe output.mp4 1920 1080 30` 生成三秒无音频 H.264 测试片，`playback_test.exe output.mp4` 检查循环、暂停和恢复。具体测试方法与限制见源码仓库的 `docs/PERFORMANCE.md`。
+
+## 素材与第三方组件
+
+星屑插画来自 GDJ 的 [Purple Haired Anime Girl With Star Background](https://commons.wikimedia.org/wiki/File:Purple_Haired_Anime_Girl_With_Star_Background.svg)，按 CC0 1.0 提供。星芒、粒子和交互为程序实时生成。发布包包含 libwebp 1.6.0 解码器、WebView2 SDK 1.0.2903.40 加载器及相应许可文件。
