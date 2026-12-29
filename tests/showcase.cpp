@@ -98,7 +98,7 @@ LRESULT CALLBACK WindowProc(HWND window, UINT msg, WPARAM key, LPARAM data) {
     }
     case WM_MOUSELEAVE:
         tracking = false;
-        if (player && slides[current].create == CreateScene) player->Mouse(msg, key, cursor);
+        if (player) player->Mouse(msg, key, cursor);
         return 0;
     case WM_DPICHANGED: {
         const RECT& r = *reinterpret_cast<const RECT*>(data);

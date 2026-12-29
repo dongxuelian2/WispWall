@@ -35,3 +35,4 @@ Renderer* CreateAnimation();
 Renderer* CreateWeb();
 Renderer* CreateScene();
 Renderer* CreatePendulum();
+Renderer* CreateElements();

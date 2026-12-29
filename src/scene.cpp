@@ -2,6 +2,7 @@
 #include "frame_timer.h"
 #include "particles.h"
 #include "fluid.h"
+#include "classic.h"
 
 #include <audioclient.h>
 #include <mmdeviceapi.h>
@@ -78,6 +79,10 @@ HRESULT Compile(pD3DCompile compiler, const char* text, SIZE_T length, const cha
 }
 
 HRESULT PixelShader(pD3DCompile compiler, const wchar_t* path, ID3DBlob** result) {
+    if (!lstrcmpiW(path,L":matrix"))
+        return Compile(compiler,classic::matrix,sizeof(classic::matrix)-1,"ps_4_0",result);
+    if (!lstrcmpiW(path,L":sunset"))
+        return Compile(compiler,classic::sunset,sizeof(classic::sunset)-1,"ps_4_0",result);
     if (lstrcmpiW(path, L":aurora") == 0)
         return Compile(compiler, aurora, sizeof(aurora)-1, "ps_4_0", result);
 

@@ -1,6 +1,6 @@
 #pragma once
 
-enum class Kind { None, Image, Video, Animation, Web, Scene, Pendulum };
+enum class Kind { None, Image, Video, Animation, Web, Scene, Pendulum, Elements };
 
 struct Source {
     Kind kind = Kind::None;

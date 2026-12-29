@@ -7,6 +7,10 @@
 #include <new>
 #include <cwchar>
 
+#ifdef WISPWALL_REST_PIXELS
+void InspectPendulumFrame(ID2D1RenderTarget* target);
+#endif
+
 namespace {
 using namespace D2D1;
 using namespace physics;
@@ -69,6 +73,7 @@ class Pendulum final : public Renderer {
     double vx = 0, vy = 0, flash = -2, measured = 0, bucket = 0;
     unsigned samples = 0;
     bool playing = false, expanded = false, moved = false, frozen = false;
+    bool settled = false, sleeping = false;
     SYSTEMTIME clock{};
     unsigned shownFps = 0;
     double lastReading = -1;
@@ -77,6 +82,29 @@ class Pendulum final : public Renderer {
         LARGE_INTEGER n;
         QueryPerformanceCounter(&n);
         return n.QuadPart / hz;
+    }
+    unsigned Rate() const { return config.fps == 250 ? refresh : config.fps; }
+    bool Holding() const { return drag == 1 || drag == 2; }
+    bool Paused() const { return frozen || Holding() || settled; }
+    void Wake() {
+        // Coalesce input while a redraw is pending. In particular, repeated
+        // mouse reports must not keep postponing the same one-shot timer.
+        if (!playing || !sleeping) return;
+        sleeping = false;
+        const double now = Now();
+        next = fmax(last + 1./Rate(), now + .001);
+        HRESULT hr = timer.Arm(window, next-now);
+        if (FAILED(hr)) PostMessageW(window, WM_RENDER_ERROR, hr, 0);
+    }
+    bool AtRest(double gravity) const {
+        // Total mechanical energy above the downward equilibrium, in units
+        // of m*g*L. Even if all of it becomes potential energy, the tip
+        // can move at most L*sqrt(3*energy) from its resting position.
+        // Testing speed alone would stop the pendulum at a turning point.
+        const auto [a,b,u,v] = state;
+        const double energy = 2*(1-cos(a)) + (1-cos(b))
+            + (2*u*u + v*v + 2*u*v*cos(a-b))/(2*gravity);
+        return 3*length*length*energy < .25*.25;
     }
     Point Joint(Point start, double angle) const {
         return {start.x + length * (float)sin(angle), start.y + length * (float)cos(angle)};
@@ -199,14 +227,17 @@ class Pendulum final : public Renderer {
     void Line(Point a, Point b, UINT color, float opacity, float weight) {
         rt->DrawLine(a, b, Ink(color, opacity), weight*unit);
     }
-    void Grid() {
-        rt->DrawBitmap(sky.Get(),RectF(0,0,width,height),clear ? 1.f : .07f);
+    void Grid(bool still) {
+        rt->DrawBitmap(sky.Get(),RectF(0,0,width,height),clear || still ? 1.f : .07f);
         constexpr UINT grid = 0x78dcff;
         float spacing = unit*46, reach = unit*140;
         float left = fmodf(.25f*pivot.x,spacing), top = fmodf(.25f*pivot.y,spacing);
         auto strength = [=](float distance) {
             float d = distance / reach;
-            return .06f + (fabsf(d) < 1.76f ? .94f*.22f*expf(-d*d) : 0.f);
+            const float alpha = .06f + (fabsf(d) < 1.76f ? .94f*.22f*expf(-d*d) : 0.f);
+            // A single clean frame needs the steady-state grid contrast of
+            // repeated source-over strokes with a 7% background fade.
+            return still ? alpha/(.07f + .93f*alpha) : alpha;
         };
         for (float x = left; x < width; x += spacing) {
             float at = x;
@@ -216,11 +247,15 @@ class Pendulum final : public Renderer {
             float at = y;
             Line({0,at},{width,at},grid,strength(y-mouse.y),1);
         }
-        if (mouse.x < 0 || mouse.y < 0) return;
+    }
+    void Crosshair() {
+        if (mouse.x < 0 || mouse.y < 0 || mouse.x >= width || mouse.y >= height) return;
+        const float spacing = unit*46;
+        float left = fmodf(.25f*pivot.x,spacing), top = fmodf(.25f*pivot.y,spacing);
         Point p{left + roundf((mouse.x-left)/spacing)*spacing,
                 top + roundf((mouse.y-top)/spacing)*spacing};
         for (int i=0; i<2; ++i) {
-            float weight = i ? 1.f : 6.f, a = i ? .4f : .08f;
+            float weight = i ? 1.f : 6.f, a = i ? .94f : .49f;
             Line({p.x-14*unit,p.y},{p.x+14*unit,p.y},cyan,a,weight);
             Line({p.x,p.y-14*unit},{p.x,p.y+14*unit},cyan,a,weight);
             rt->DrawEllipse(Ellipse(p,10*unit,10*unit), Ink(pink,.75f*a),weight*unit);
@@ -273,7 +308,7 @@ class Pendulum final : public Renderer {
         if (!readout || stats.seconds-lastReading >= .24 || shownFps != config.fps) {
             lastReading = stats.seconds;
             auto size = rt->GetPixelSize();
-            const bool paused = frozen || drag == 1 || drag == 2;
+            const bool paused = Paused();
             swprintf(line,80,L"%.1f",measured); Layout(values[0],line);
             swprintf(line,80,L"%.2f",measured ? 1000/measured : 0); Layout(values[1],line);
             Layout(values[2],paused ? L"0.0000 s" : L"0.0056 s");
@@ -308,28 +343,16 @@ class Pendulum final : public Renderer {
         }
     }
 
-    HRESULT Frame() {
-        const double now = Now(), elapsed = now-last;
-        const unsigned fps = config.fps == 250 ? refresh : config.fps;
-        last = now;
-        stats.seconds += elapsed;
-        if (!frozen && drag != 1 && drag != 2) {
-            remainder += clamp(elapsed, 0, 1.0/fps + .075);
-            const double gravity = 1750.0 * GetDpiForWindow(window) / (96 * length);
-            while (remainder >= dt) {
-                step(state, gravity);
-                remainder -= dt;
-            }
-        }
+    HRESULT DrawCanvas(double elapsed, bool still) {
         rt = canvas.Get();
         rt->BeginDraw();
-        Grid();
+        Grid(still);
         blend->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
         // Display the fraction of the next step without integrating it twice.
         // Even a panel refreshing above 180 Hz gets distinct bob positions.
-        double fraction = drag == 1 || drag == 2 ? 0 : remainder;
+        double fraction = Holding() ? 0 : remainder;
         Point a = Joint(pivot,state.a+fraction*state.u), b = Joint(a,state.b+fraction*state.v);
-        if (!clear && !frozen && drag != 1 && drag != 2) {
+        if (!clear && !Paused()) {
             float speed = hypotf(b.x-displayedB.x,b.y-displayedB.y)/float(dpi*fmax(.0001,elapsed));
             hue = fmodf(hue+54.f*float(elapsed),360.f);
             const UINT color = Spectrum(hue,speed);
@@ -342,17 +365,17 @@ class Pendulum final : public Renderer {
         displayedB = b;
         Rod(pivot,a,cyan);
         Rod(a,b,pink);
-        rt->FillEllipse(Ellipse(pivot,radius*1.2f,radius*1.2f),Ink(0x78dcff,.08f));
-        rt->FillEllipse(Ellipse(pivot,radius*.6f,radius*.6f),Ink(0xc8f0ff,.22f));
+        rt->FillEllipse(Ellipse(pivot,radius*1.2f,radius*1.2f),Ink(0x78dcff,still ? .72f : .08f));
+        rt->FillEllipse(Ellipse(pivot,radius*.6f,radius*.6f),Ink(0xc8f0ff,still ? .80f : .22f));
         Orb(a,0,1);
         Orb(b,1,1);
         float age = (float)(stats.seconds - flash);
-        if (age < .75f) {
+        if (!still && age < .75f) {
             const float r = (6 + age*312)*unit, alpha = .85f*expf(-5*age);
             rt->DrawEllipse(Ellipse(ripple,r,r),Ink(rippleColor,alpha*.3f),8*unit);
             rt->DrawEllipse(Ellipse(ripple,r,r),Ink(rippleColor,alpha),2*unit);
         }
-        if (drag == 1 || drag == 2) {
+        if (Holding() && !still) {
             Point start = drag == 1 ? a : b;
             float speed = float(hypot(vx,vy));
             float len = float(clamp(speed*.05,12*unit,140*unit));
@@ -365,14 +388,47 @@ class Pendulum final : public Renderer {
                 float a = angle+side*.65f;
                 Line(end,{end.x-10*unit*cosf(a),end.y-10*unit*sinf(a)},color,.86f,2.2f);
             }
-            Label(dragText.Get(),(start.x-clockX)/unit+14,(start.y-clockY)/unit-28,12,ice);
         }
         blend->SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
-        HRESULT hr = rt->EndDraw();
+        return rt->EndDraw();
+    }
+
+    HRESULT Frame() {
+        const double now = Now(), elapsed = now-last;
+        const unsigned fps = Rate();
+        last = now;
+        stats.seconds += elapsed;
+        if (!Paused()) {
+            remainder += clamp(elapsed, 0, 1.0/fps + .075);
+            const double gravity = 1750.0 * GetDpiForWindow(window) / (96 * length);
+            while (remainder >= dt) {
+                step(state, gravity);
+                remainder -= dt;
+            }
+            if (AtRest(gravity)) {
+                state = {};
+                remainder = 0;
+                settled = true;
+                readout = false;
+            }
+        }
+        // Active drags keep the normal feedback. After the throw velocity
+        // expires, replace all old strokes once and reuse the clean bitmap
+        // for clock ticks. Only input or a resize invalidates that frame.
+        const bool still = Holding() ? mouse.x < 0 || now-lastMove >= .1 : (frozen || settled);
+        HRESULT hr = still && sleeping && !clear ? S_OK : DrawCanvas(elapsed,still);
         rt = display.Get();
         if (SUCCEEDED(hr)) {
             rt->BeginDraw();
             rt->DrawBitmap(accumulated.Get(),RectF(0,0,width,height));
+            Crosshair();
+#ifdef WISPWALL_REST_PIXELS
+            InspectPendulumFrame(rt);
+#endif
+            if (Holding()) {
+                Point start = drag == 1 ? displayedA : displayedB;
+                Label(dragText.Get(),(start.x-clockX)/unit+14,(start.y-clockY)/unit-28,12,ice);
+            }
             Hud();
             hr = rt->EndDraw();
         }
@@ -390,9 +446,8 @@ class Pendulum final : public Renderer {
             bucket = stats.seconds;
         }
         const double end = Now();
-        if (frozen && !drag) {
-            // A frozen experiment still shows the wall clock. Only redraw
-            // when its seconds change, or immediately on direct interaction.
+        sleeping = still && !clear;
+        if (sleeping) {
             next = end;
             SYSTEMTIME t;
             GetLocalTime(&t);
@@ -433,12 +488,13 @@ public:
     HRESULT SetPlaying(bool play) override {
         if (playing == play) return S_OK;
         playing = play;
-        if (!play) { drag = 0; timer.Stop(); return S_OK; }
+        if (!play) { drag = 0; sleeping = false; timer.Stop(); return S_OK; }
         last = next = Now();
         return Frame();
     }
     void Resize() override {
         if (rt && FAILED(Size())) PostMessageW(window,WM_RENDER_ERROR,E_FAIL,0);
+        else Wake();
     }
     void Message(UINT msg, WPARAM id, LPARAM) override {
         if (msg == WM_TIMER && id == 1 && playing) {
@@ -448,7 +504,20 @@ public:
     }
     void Mouse(UINT msg, WPARAM, POINT pos) override {
         Point p{(float)pos.x,(float)pos.y};
-        mouse = p;
+        // On a captured release outside the desktop the host passes the
+        // last valid point to finish the throw. It is not a pointer re-entry.
+        const bool outside = p.x < 0 || p.y < 0 || p.x >= width || p.y >= height;
+        const bool hidden = msg == WM_MOUSELEAVE || outside ||
+                            (msg == WM_LBUTTONUP && mouse.x < 0);
+        const Point hover = hidden ? Point{-10000,-10000} : p;
+        const bool changed = hover.x != mouse.x || hover.y != mouse.y;
+        if (msg == WM_MOUSELEAVE && !changed) return;
+        if (msg == WM_MOUSEMOVE && !changed && (!Holding() || (p.x == down.x && p.y == down.y))) return;
+        mouse = hover;
+        // Hover alone invalidates the grid even when physics is asleep.
+        Wake();
+        if (msg == WM_MOUSELEAVE || (msg == WM_MOUSEMOVE && !drag)) return;
+        const bool wasPaused = Paused();
         Point a = Joint(pivot,state.a), b = Joint(a,state.b);
         const double now = Now();
         if (msg == WM_LBUTTONDOWN) {
@@ -464,9 +533,9 @@ public:
             else if (hypot(p.x-displayedB.x,p.y-displayedB.y) <= 1.6f*radius) drag = 2;
             else if (hypot(p.x-displayedA.x,p.y-displayedA.y) <= 1.6f*radius) drag = 1;
             else drag = 5;
+            if (Holding()) settled = false;
         }
         if (!drag) return;
-        const bool wasFrozen = frozen;
         const float dx = p.x-down.x, dy = p.y-down.y;
         if (hypot(dx,dy) > 4*unit) moved = true;
         if (msg == WM_LBUTTONUP) {
@@ -511,10 +580,8 @@ public:
             down = p;
             lastMove = now;
         }
-        if (wasFrozen || frozen) {
-            next = last = now;
-            timer.Arm(window,.001);
-        }
+        if (Paused() != wasPaused) readout = false;
+        if (wasPaused && !Paused()) last = now;
     }
     Statistics Stats() override { return stats; }
     ~Pendulum() override { SetPlaying(false); }

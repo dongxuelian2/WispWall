@@ -74,7 +74,8 @@ static bool Test(Renderer* scene, HWND w, const wchar_t* path) {
 
 int main() {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 2;
-    const wchar_t* paths[] = {L":turbulence", L":aurora", L"examples/ripple.hlsl", L":starlight"};
+    const wchar_t* paths[] = {L":turbulence", L":aurora", L":matrix", L":sunset",
+                              L"examples/ripple.hlsl", L":starlight"};
     bool ok = true;
     for (auto path : paths) {
         HWND w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,

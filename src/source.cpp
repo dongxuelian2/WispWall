@@ -196,9 +196,11 @@ const wchar_t* Package(Source& source) {
 
 const wchar_t* Resolve(const wchar_t* input, Source& source) {
     if (!input || !*input) return L"请选择壁纸文件或壁纸目录。";
-    if (Same(input, L":pendulum") || Same(input, L":aurora") ||
+    if (Same(input, L":pendulum") || Same(input, L":aurora") || Same(input,L":elements") ||
+        Same(input,L":matrix") || Same(input,L":sunset") ||
         Same(input, L":turbulence") || Same(input, L":starlight")) {
-        source.kind = Same(input, L":pendulum") ? Kind::Pendulum : Kind::Scene;
+        source.kind = Same(input,L":elements") ? Kind::Elements :
+                      Same(input, L":pendulum") ? Kind::Pendulum : Kind::Scene;
         StringCchCopyW(source.path, ARRAYSIZE(source.path), input);
         return nullptr;
     }

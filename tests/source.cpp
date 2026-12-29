@@ -59,6 +59,9 @@ bool Is(const std::wstring& path, Kind expected) {
 bool Run() {
     CHECK(Is(L":pendulum", Kind::Pendulum));
     CHECK(Is(L":aurora", Kind::Scene));
+    CHECK(Is(L":matrix", Kind::Scene));
+    CHECK(Is(L":sunset", Kind::Scene));
+    CHECK(Is(L":elements", Kind::Elements));
     CHECK(Is(L":turbulence", Kind::Scene));
     CHECK(Is(L":starlight", Kind::Scene));
     CHECK(Is(L":unknown", Kind::None));

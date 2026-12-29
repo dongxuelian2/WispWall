@@ -1,14 +1,24 @@
 # WispWall
 
-Windows 10 / 11 原生壁纸引擎。双击 **WispWall.exe**，选择显示器和场景，点「应用壁纸」。也可以把本地文件或已解压的壁纸文件夹拖进设置窗口。单击托盘图标重新打开设置，右键可暂停、继续或退出。
+Windows 10 / 11 原生壁纸引擎。双击 **WispWall.exe** 打开壁纸库，选择显示器。单击卡片查看大图和参数，双击或点击「应用壁纸」切换。应用后窗口保持打开。关闭窗口会释放缩略图和库数据，动态壁纸继续播放。单击托盘图标重新打开壁纸库。
 
-设置静态图片会更改 Windows 背景。没有其他动态壁纸时，程序随即退出。动态壁纸则挂在桌面图标下方，退出后露出原来的背景。无需管理员权限，不添加开机启动项，不在下次启动时自动重放文件。
+静态图片会更改 Windows 背景。没有其他动态壁纸时，关闭库窗口就会退出程序。动态壁纸挂在图标下方，退出后露出原来的背景。右键托盘图标可暂停、继续或退出。
+
+## 管理与启动
+
+- 点击「添加壁纸」或按 Ctrl+O 可多选，也可以拖入文件或已解压的壁纸包目录。库只记录本机文件路径，不复制或删除源文件。移动源文件后请重新添加。视频可在同一目录放置同名封面，例如 `夏夜.mp4.jpg`。没有封面时会尝试读取系统缩略图。
+- 按 Ctrl+F 搜索名称或类型。选择「自定义顺序」并清除搜索后，可拖动卡片或用前移、后移跨页排列。方向键移动选择，Ctrl+方向键移动壁纸，回车应用。按名称或类型排序时保留原来的自定义顺序。
+- 「移除」或 Delete 会将所选壁纸移出库，并停止在所有显示器上播放该动态壁纸，原文件和 Windows 静态背景保留。窗口关闭前可按 Ctrl+Z 撤销最近一次移除。「恢复内置」可补回隐藏的内置壁纸。库最多保存 512 项，位置为 `%LOCALAPPDATA%\WispWall\library.v1`。
+- 「开机自启动」默认关闭。在库窗口或托盘右键菜单中开启后，仅为当前 Windows 用户注册登录启动。登录后后台恢复上次应用的动态壁纸、对应显示器和播放参数，不弹出库窗口。缺失的文件和显示器会跳过。关闭开关会移除本程序的启动项和恢复记录。
 
 ## 内置场景
 
 | 名称 | 选择器 | 交互 |
 | --- | --- | --- |
-| 双摆 | `:pendulum` | 单击空白处冻结或继续，拖动摆球再松手可抛出。拖动时钟可移动面板，单击时钟展开帧率滑杆和读数 |
+| 双摆 | `:pendulum` | 单击空白处冻结或继续，拖动摆球后松手可抛出。冻结、拖住不动或自然停稳后消除残影，鼠标仍能点亮网格。点时钟展开读数，拖动时钟可移动面板 |
+| 元素周期表 | `:elements` | 悬停查看 118 个元素的名称、分类和原子量。单击锁定，再次单击解除。静止时不设帧定时器 |
+| 数字雨 | `:matrix` | 两层下落的发光字符随鼠标改变颜色和位置 |
+| 霓虹落日 | `:sunset` | 地平线、远山与移动网格随鼠标产生视差 |
 | 湍流 | `:turbulence` | 初始静止。划过桌面空白处即可搅动彩墨，单击可增加扰动。停手后涡旋继续扩散，约 9 秒后休眠 |
 | 星屑 | `:starlight` | 鼠标拨开 3,072 个粒子。GPU 一次实例化绘制插画和粒子 |
 | 极光 | `:aurora` | 不同深度的山脊、月亮和极光随鼠标产生视差 |
@@ -38,6 +48,9 @@ Windows 10 / 11 原生壁纸引擎。双击 **WispWall.exe**，选择显示器�
 ```powershell
 .\WispWall.exe :pendulum --fps 60 --scale 100 --input-hz 120
 .\WispWall.exe :turbulence --monitor 2
+.\WispWall.exe :elements
+.\WispWall.exe :matrix
+.\WispWall.exe :sunset
 .\WispWall.exe :starlight --all --global-pause
 .\WispWall.exe .\examples
 .\WispWall.exe "D:\Wallpapers\lake.mp4"
@@ -75,5 +88,7 @@ ctest --test-dir build --output-on-failure
 - `sample.exe output.mp4 1920 1080 30` 生成三秒无音频 H.264 测试片，`playback_test.exe output.mp4` 检查循环、暂停和恢复。具体测试方法与限制见源码仓库的 `docs/PERFORMANCE.md`。
 
 ## 素材与第三方组件
+
+元素中文名参考[中国化学会](https://www.chemsoc.org.cn/library/a2611.html)，简化标准原子量参考 [CIAAW](https://ciaaw.org/abridged-atomic-weights.htm)。无标准原子量的元素显示横线。系统缺少部分生僻字时，表格会显示字形部件。
 
 星屑插画来自 GDJ 的 [Purple Haired Anime Girl With Star Background](https://commons.wikimedia.org/wiki/File:Purple_Haired_Anime_Girl_With_Star_Background.svg)，按 CC0 1.0 提供。星芒、粒子和交互为程序实时生成。发布包包含 libwebp 1.6.0 解码器、WebView2 SDK 1.0.2903.40 加载器及相应许可文件。

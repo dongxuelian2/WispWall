@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "coverage.h"
 #include "desktop.h"
+#include "login.h"
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wtsapi32.h>
@@ -23,7 +24,7 @@ bool manual, locked, off, suspended, global, watching, input, pending, busy, shu
 unsigned count;
 HWINEVENTHOOK hooks[7];
 HPOWERNOTIFY power;
-enum class Action : unsigned { Settings, Play, Pause, Resume, Stop, Status };
+enum class Action : unsigned { Settings, Play, Pause, Resume, Stop, Status, Restore };
 struct Request {
     Action action = Action::Settings;
     unsigned monitor = 1;
@@ -54,7 +55,7 @@ struct Slot {
     bool Active() const { return source.kind != Kind::None; }
     bool Interactive() const {
         return playing && (source.kind == Kind::Scene || source.kind == Kind::Pendulum ||
-                           source.kind == Kind::Web);
+                           source.kind == Kind::Web || source.kind == Kind::Elements);
     }
     void Detach() {
         if (hovered == this) hovered = nullptr;
@@ -81,6 +82,7 @@ struct Slot {
         case Kind::Web: renderer = CreateWeb(); break;
         case Kind::Scene: renderer = CreateScene(); break;
         case Kind::Pendulum: renderer = CreatePendulum(); break;
+        case Kind::Elements: renderer = CreateElements(); break;
         default: return E_INVALIDARG;
         }
         if (!renderer) return E_NOTIMPL;
@@ -153,7 +155,8 @@ void Failed(Slot& slot, HRESULT hr) {
         L"请检查文件、显卡驱动和着色器。");
     slot.Clear();
     if (Any()) Tray(NIM_MODIFY,message);
-    else { Warn(message); PostQuitMessage(1); }
+    else { Warn(message); if (!SettingsOpen()) PostQuitMessage(1); }
+    SyncSettings();
 }
 
 LRESULT CALLBACK Surface(HWND w, UINT msg, WPARAM a, LPARAM b) {
@@ -244,7 +247,7 @@ void RawMouse(HRAWINPUT handle) {
     if (target && ((pressed && pressed != target) || !Blank(p) ||
                    !target->Interactive() || !ScreenToClient(target->window,&p))) target = nullptr;
     if (hovered != target) {
-        if (hovered && hovered->Interactive() && hovered->source.kind != Kind::Pendulum)
+        if (hovered && hovered->Interactive())
             hovered->renderer->Mouse(WM_MOUSELEAVE,0,lastPoint);
         hovered = target;
     }
@@ -370,6 +373,52 @@ HRESULT SetImage(const Source& src, unsigned monitor) {
 }
 } // namespace
 
+bool StartsAtLogin() { return login::Enabled(); }
+
+static bool RememberDesktop() {
+    login::Saved rows[limit]{};
+    unsigned n=0;
+    for (auto& s : slots) if (s.Active()) {
+        auto& r=rows[n++];
+        StringCchCopyW(r.device,ARRAYSIZE(r.device),s.device);
+        StringCchCopyW(r.path,ARRAYSIZE(r.path),s.source.path);
+        r.fps=s.options.fps;
+        r.scale=s.options.scale;
+        r.input=s.options.inputHz;
+        r.audio=s.options.audio;
+        r.global=global;
+    }
+    return login::Write(rows,n);
+}
+bool StartAtLogin(bool enabled) {
+    if (enabled && !RememberDesktop()) return false;
+    return login::Toggle(enabled);
+}
+static void RememberIfEnabled() {
+    if (StartsAtLogin() && !RememberDesktop()) Tray(NIM_MODIFY,L"无法保存登录恢复设置。");
+}
+static void RestoreDesktop() {
+    login::Saved rows[limit]{};
+    unsigned n=login::Read(rows,limit);
+    for (unsigned i=0;i<n;++i) {
+        const auto& r=rows[i];
+        if (!login::Valid(r)) continue;
+        Source src{};
+        if (ResolveSource(r.path,src) || src.kind==Kind::Image) continue;
+        for (unsigned j=0;j<count;++j) {
+            if (lstrcmpiW(screens[j].device,r.device)) continue;
+            Slot& slot=slots[j];
+            StringCchCopyW(slot.device,ARRAYSIZE(slot.device),r.device);
+            slot.source=src;
+            slot.options={r.fps,r.scale,r.input,r.audio!=0};
+            global=r.global!=0;
+        }
+    }
+    if (!Any()) { PostQuitMessage(0); return; }
+    Watch();
+    Refresh();
+}
+
 bool ReadOptions(unsigned m, Source& src, Options& options, bool& globalPause) {
     globalPause = global;
     if (m > count || !count) return false;
@@ -413,8 +462,19 @@ bool ApplySource(unsigned monitor, const wchar_t* inputPath, const Options& opti
     if (Any()) {
         Tray(NIM_MODIFY);
         Refresh();
-    } else PostQuitMessage(0);
+    } else if (!SettingsOpen()) PostQuitMessage(0);
+    RememberIfEnabled();
     return true;
+}
+
+void StopUsing(const wchar_t* path) {
+    if (busy || shuttingDown) return;
+    busy = true;
+    for (auto& slot : slots)
+        if (slot.Active() && !lstrcmpiW(slot.source.path,path)) slot.Clear();
+    busy = false;
+    Refresh();
+    RememberIfEnabled();
 }
 
 void SettingsClosed() {
@@ -426,8 +486,11 @@ bool Dispatch(const Request& request) {
     if (busy || shuttingDown) return false;
     switch (request.action) {
     case Action::Settings: ShowSettings(control); return true;
-    case Action::Play:
-        return ApplySource(request.monitor,request.path,request.options,request.globalPause);
+    case Action::Play: {
+        bool ok = ApplySource(request.monitor,request.path,request.options,request.globalPause);
+        if (ok) SyncSettings();
+        return ok;
+    }
     case Action::Pause:
     case Action::Resume:
         manual = request.action == Action::Pause;
@@ -439,7 +502,8 @@ bool Dispatch(const Request& request) {
         if (request.monitor) {
             auto slot = FindSlot(screens[request.monitor-1]);
             if (slot) slot->Clear();
-            if (Any()) { Refresh(); return true; }
+            RememberIfEnabled();
+            if (Any() || SettingsOpen()) { Refresh(); SyncSettings(); return true; }
         }
         PostQuitMessage(0);
         return true;
@@ -449,7 +513,8 @@ bool Dispatch(const Request& request) {
 
 void Menu() {
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu,MF_STRING,1,L"壁纸设置…");
+    AppendMenuW(menu,MF_STRING,1,L"打开壁纸库…");
+    AppendMenuW(menu,MF_STRING | (StartsAtLogin() ? MF_CHECKED : 0),5,L"开机自启动");
     AppendMenuW(menu,MF_STRING,2,manual ? L"继续播放" : L"暂停全部");
     AppendMenuW(menu,MF_STRING | (global ? MF_CHECKED : 0),3,L"任一屏幕遮挡时全部暂停");
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
@@ -462,8 +527,12 @@ void Menu() {
     PostMessageW(control,WM_NULL,0,0);
     if (id == 1) ShowSettings(control);
     if (id == 2) { manual = !manual; Tray(NIM_MODIFY); Refresh(); }
-    if (id == 3) { global = !global; Refresh(); }
+    if (id == 3) { global = !global; Refresh(); RememberIfEnabled(); SyncSettings(); }
     if (id == 4) PostQuitMessage(0);
+    if (id == 5) {
+        if(!StartAtLogin(!StartsAtLogin())) Warn(L"无法更改当前用户的启动设置。");
+        SyncSettings();
+    }
 }
 void Report() {
     wchar_t info[4096]{}, line[128];
@@ -578,6 +647,7 @@ bool Parse(int argc, wchar_t** argv, Request& r) {
         } else if (r.action != Action::Settings) return false;
         else if (!lstrcmpW(arg,L"--pause")) r.action = Action::Pause;
         else if (!lstrcmpW(arg,L"--resume")) r.action = Action::Resume;
+        else if (!lstrcmpW(arg,L"--restore") && argc==2) r.action = Action::Restore;
         else if (!lstrcmpW(arg,L"--stop")) r.action = Action::Stop;
         else if (!lstrcmpW(arg,L"--status")) r.action = Action::Status;
         else if (*arg != L'-') {
@@ -623,7 +693,8 @@ int Run(Request& r) {
                               nullptr,nullptr,instance,nullptr);
     if (!control) return 1;
     EnumDisplayMonitors(nullptr,nullptr,Collect,0);
-    if (!Dispatch(r)) return 1;
+    if (r.action==Action::Restore) RestoreDesktop();
+    else if (!Dispatch(r)) return 1;
     MSG msg{};
     while (GetMessageW(&msg,nullptr,0,0) > 0) {
         if (FilterSettings(&msg)) continue;
@@ -652,16 +723,17 @@ int WINAPI wWinMain(HINSTANCE module,HINSTANCE,LPWSTR,int) {
     auto argv = CommandLineToArgvW(GetCommandLineW(),&argc);
     Request r;
     if (!argv || !Parse(argc,argv,r)) {
-        Print(L"WispWall.exe [文件路径 | :pendulum | :turbulence | :starlight | :aurora]\r\n"
+        Print(L"WispWall.exe [文件路径 | :pendulum | :turbulence | :starlight | :aurora | :elements | :matrix | :sunset]\r\n"
               L"[--monitor N | --all] [--fps 1..240] [--scale 25..100] [--input-hz 1..120]\r\n"
               L"[--global-pause] [--audio]\r\n\r\n"
-              L"WispWall.exe --status | --pause | --resume | --stop [--monitor N]\r\n");
+              L"WispWall.exe --status | --pause | --resume | --restore | --stop [--monitor N]\r\n");
         return argc == 2 && !lstrcmpW(argv[1],L"--help") ? 0 : 2;
     }
     LocalFree(argv);
     HANDLE single = CreateMutexW(nullptr,FALSE,L"Local\\WispWall.Instance.1");
     if (!single) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (r.action==Action::Restore) return 0;
         for (int i=0; i<40; ++i) {
             if (auto existing = FindWindowW(controlClass,nullptr)) return Forward(existing,r);
             Sleep(25);
@@ -669,7 +741,8 @@ int WINAPI wWinMain(HINSTANCE module,HINSTANCE,LPWSTR,int) {
         return 1;
     }
     if (r.action == Action::Status) { Print(L"stopped\r\n"); return 0; }
-    if (r.action != Action::Play && r.action != Action::Settings) return 0;
+    if (r.action==Action::Restore) { if(!StartsAtLogin()) return 0; }
+    else if (r.action != Action::Play && r.action != Action::Settings) return 0;
     if (FAILED(RoInitialize(RO_INIT_SINGLETHREADED))) return 1;
     int result = Run(r);
     RoUninitialize();

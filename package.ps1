@@ -16,8 +16,11 @@ if (Test-Path -LiteralPath (Join-Path $bin 'showcase.exe')) {
 }
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination $dest -Force
 $assets = @('starlight.png', 'ripple.hlsl', 'wispwall.json')
+New-Item -ItemType Directory -Force -Path (Join-Path $examples 'covers') | Out-Null
+$assets += 'pendulum','turbulence','elements','starlight','aurora','matrix','sunset' |
+    ForEach-Object { "covers/$_.jpg" }
 foreach ($file in $assets) {
-    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "examples\$file") -Destination $examples -Force
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot "examples\$file") -Destination (Join-Path $examples $file) -Force
 }
 $zip = Join-Path $PSScriptRoot 'dist\WispWall-win-x64.zip'
 # Explicit entries keep user-added files out of the archive.

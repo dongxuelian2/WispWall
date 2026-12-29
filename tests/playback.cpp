@@ -49,19 +49,25 @@ int wmain(int argc, wchar_t** argv) {
         L"WispWall rendering test", WS_POPUP, 0, 0, 1280, 720, nullptr, nullptr, instance, nullptr);
     if (!w) return 3;
     SetLayeredWindowAttributes(w, 0, 255, LWA_ALPHA);
-    if (argc > 2) SetWindowPos(w, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW);
+    if (argc > 2 && !wcscmp(argv[2], L"--show"))
+        SetWindowPos(w, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE | SWP_SHOWWINDOW);
     wchar_t path[1024];
     GetFullPathNameW(argv[1], ARRAYSIZE(path), path, nullptr);
     player = CreateVideo();
     error = player->Open(w, path, {});
     if (SUCCEEDED(error)) error = player->SetPlaying(true);
+    // Detect the actual timestamp wrap. The generated fixture is three seconds
+    // long, but a real wallpaper can run well past the old five-second cutoff.
+    const ULONGLONG deadline = GetTickCount64() + 22000;
     Statistics before{};
-    for (int i = 0; i < 24 && SUCCEEDED(error) && before.seconds < 1.65; ++i)
-        before = sample(250);
     bool looped = false;
-    for (int i = 0; i < 16 && SUCCEEDED(error) && !looped; ++i) {
-        Statistics loop = sample(250);
-        looped = loop.seconds < before.seconds;
+    while (SUCCEEDED(error) && GetTickCount64() < deadline) {
+        Statistics next = sample(250);
+        if (before.frames && next.seconds + .1 < before.seconds) {
+            looped = true;
+            break;
+        }
+        before = next;
     }
     if (SUCCEEDED(error)) error = player->SetPlaying(false);
     Statistics paused = sample(500);

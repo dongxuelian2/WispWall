@@ -5,6 +5,11 @@
 void ShowSettings(HWND owner);
 bool FilterSettings(MSG* message);
 void CloseSettings();
+bool SettingsOpen();
+bool StartsAtLogin();
+bool StartAtLogin(bool enabled);
+void SyncSettings();
+void StopUsing(const wchar_t* path);
 HICON AppIcon(); // shared, owned by the module
 
 // Host callbacks. Monitor 0 means all, 1 is primary.
