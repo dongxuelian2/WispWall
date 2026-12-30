@@ -9,10 +9,14 @@
 #include <strsafe.h>
 #include <windowsx.h>
 #include <cwchar>
+#include <initializer_list>
 #include <new>
+#include <algorithm>
 
 namespace {
-constexpr int pageSize=9, totalWidth=1008,totalHeight=656;
+constexpr int maxCards=64,defaultWidth=1008,defaultHeight=628,minWidth=750,minHeight=500;
+int columns=3,rows=3,pageSize=9,cardW=198,cardH=150,gridLeft=24,gridTop=73,
+    strideX=210,strideY=164,split=665,gridBottom=558,totalWidth=defaultWidth,totalHeight=defaultHeight;
 constexpr COLORREF paper=RGB(245,246,250), white=RGB(255,255,255), ink=RGB(28,34,51),
     muted=RGB(83,94,116), accent=RGB(72,69,201), faint=RGB(218,223,233),
     inactive=RGB(153,159,174), active=RGB(9,125,92);
@@ -21,7 +25,7 @@ struct Builtin {const wchar_t *key,*name,*hint;};
 constexpr Builtin builtins[]={
     {L":pendulum",L"双摆",L"拖动摆球后松手。单击空白处暂停或继续，点时钟展开数据。"},
     {L":turbulence",L"湍流",L"划过桌面空白处搅动彩墨。停手后涡流会慢慢散开。"},
-    {L":elements",L"元素周期表",L"移动鼠标查看元素详情，单击元素锁定选择。"},
+    {L":elements",L"元素周期表",L"悬停放大，单击查看轨道。点顶部分组高亮同类元素，拖动调整位置。"},
     {L":starlight",L"星屑",L"移动鼠标，拨开 3,072 颗飘落的星屑。"},
     {L":aurora",L"极光",L"轻移鼠标，远近山峰与月亮随视角移动。"},
     {L":matrix",L"数字雨",L"掠过代码瀑布，点亮鼠标周围的字符。"},
@@ -46,13 +50,58 @@ void Title(const Source& s,wchar_t (&name)[260]) {
     else {
         StringCchCopyW(name,260,PathFindFileNameW(s.path));
         PathRemoveExtensionW(name);
+        // Keep download IDs on disk for deduplication, out of the card title.
+        auto n=wcslen(name);
+        if(n>11 && !wcsncmp(name+n-11,L" · ",3) && wcsspn(name+n-8,L"0123456789abcdef")==8)
+            name[n-11]=0;
     }
 }
 HWND dialog;
+enum PageId { Local, Online, Preferences };
+PageId tab=Local, backTab=Local;
+constexpr int navIds[]={IDC_LOCAL,IDC_ONLINE,IDC_PREFERENCES};
+int navLeft[]={16,112,208}, navWidth[]={96,96,72};
+int searchX,searchW,visibleSlots;
+bool arranging,ready,openMaximized,rememberSize;
+enum class Action { Ready, Applying, Applied, Failed, Cancelling };
+Action action;
+constexpr int localIds[]={IDC_SEARCH,IDC_SORT,IDC_REMOVE,IDC_UNDO,IDC_PREV,IDC_NEXT,
+                          IDC_TUNE,IDOK};
+constexpr int prefIds[]={IDC_STARTUP,IDC_GLOBAL,IDC_AUDIO,IDC_RESTORE,IDC_DEFAULTS,IDC_APPLY_OPTIONS,
+                         IDC_DAILY,IDC_SHUFFLE,IDC_PREVIOUS,IDC_BATTERY,IDC_REMEMBER,IDC_RESET_SIZE,
+                         IDC_FPS,IDC_SCALE,IDC_INPUT,IDC_FPS_SPIN,IDC_SCALE_SPIN,IDC_INPUT_SPIN};
+constexpr UINT_PTR chromeTimer=64;
+constexpr int headerHeight=65;
+struct Transition {
+    float value=0,from=0,to=0;
+    ULONGLONG since=0;
+    void Set(float end,bool animate) {
+        from=value;
+        to=end;
+        since=animate && from!=end ? GetTickCount64() : 0;
+        if(!since) value=end;
+    }
+    bool Step(ULONGLONG now) {
+        if(!since) return false;
+        float t=float(now-since)/175.f;
+        if(t>=1) {since=0;value=to;}
+        else {float k=1-t;value=to+(from-to)*k*k*k;}
+        return true;
+    }
+} marker;
+constexpr int switchIds[]={IDC_STARTUP,IDC_GLOBAL,IDC_AUDIO,IDC_DAILY,IDC_BATTERY,IDC_REMEMBER};
+constexpr int switchCount=ARRAYSIZE(switchIds);
+Transition knobs[switchCount];
+bool AnimateUI() {
+    BOOL enabled=TRUE;
+    return IsWindowVisible(dialog) && !IsIconic(dialog) &&
+        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0) && enabled;
+}
+bool viewingSpace=false,undoStartup=false;
 Library* lib;
 bool loading,readOnly;
 const wchar_t* catalogFile;
-int order[Library::limit],filtered,selected,page,hot=-1,drag=-1,target=-1;
+int order[Library::limit],filtered,selected,page,hot=-1;
 wchar_t current[1024],notice[128];
 int dpi=96;
 enum Font {Normal,Caption,Bold,Heading,Main,FontCount};
@@ -67,10 +116,30 @@ struct Thumbnail {
         *this={};
     }
 };
-Thumbnail thumbs[pageSize];
+Thumbnail thumbs[maxCards];
+constexpr UINT_PTR turnTimer=61;
+void StopCardMotion();
+struct Drag {
+    int pressed=-1,from=-1,to=-1,previewPage=0,edge=0;
+    POINT anchor{},pointer{};
+    HWND ghost=nullptr;
+    // A page can borrow one card from its neighbour while making room.
+    Thumbnail extra[maxCards+1];
+} drag;
 int Scale(int x) {return MulDiv(x,dpi,96);}
 RECT Box(int x,int y,int w,int h) {return {Scale(x),Scale(y),Scale(x+w),Scale(y+h)};}
 HWND Item(int id){return GetDlgItem(dialog,id);}
+RECT WebBounds(){RECT r{};GetClientRect(dialog,&r);r.top=Scale(headerHeight);return r;}
+bool Checked(int id){return IsDlgButtonChecked(dialog,id)==BST_CHECKED;}
+void RefreshSwitches(bool animate=false) {
+    for(int i=0;i<switchCount;++i) {
+        auto& knob=knobs[i];
+        float end=Checked(switchIds[i])?1.f:0.f;
+        if(!animate || knob.to!=end) knob.Set(end,animate && AnimateUI());
+        if(knob.since && !SetTimer(dialog,chromeTimer,15,nullptr)) knob.Set(end,false);
+        InvalidateRect(Item(switchIds[i]),nullptr,FALSE);
+    }
+}
 LRESULT Send(int id,UINT msg,WPARAM a=0,LPARAM b=0){return SendDlgItemMessageW(dialog,id,msg,a,b);}
 int At(int cell) {
     int i=page*pageSize+cell;
@@ -98,7 +167,7 @@ void Text(HDC dc,const wchar_t* s,RECT r,Font font=Normal,COLORREF c=ink,
     DrawTextW(dc,s,-1,&r,flags|DT_NOPREFIX);
     SelectObject(dc,old);
 }
-// Only cache the current page. Browsing never starts a web or video player.
+// Browsing never starts a web or video player.
 void VideoInfo(const wchar_t* file,Thumbnail& t) {
     constexpr GUID video={0x64440491,0x4c8b,0x11d1,{0x8b,0x70,8,0,0x36,0xb1,0x1a,3}};
     constexpr GUID media={0x64440490,0x4c8b,0x11d1,{0x8b,0x70,8,0,0x36,0xb1,0x1a,3}};
@@ -135,11 +204,9 @@ HBITMAP LoadCover(const Source& s,Thumbnail& t) {
     }
     return cover;
 }
-void Picture(HDC dc,RECT r,int cell) {
-    const int index=At(cell);
-    if(index<0) return;
+void Picture(HDC dc,RECT r,int index,Thumbnail& t) {
+    if(index<0 || !RectVisible(dc,&r)) return;
     auto& s=lib->items[index];
-    auto& t=thumbs[cell];
     if(t.index!=index) {
         t.Reset(); t.index=index; t.image=LoadCover(s,t);
     }
@@ -177,106 +244,256 @@ void Notify(const wchar_t* s=L"") {
 void Save() {
     if(readOnly || !lib->Save(catalogFile)) Notify(L"库保存失败，本次变动暂时只在窗口内有效。");
 }
+bool Scene(Kind kind){return kind==Kind::Scene || kind==Kind::Pendulum;}
+bool Interactive(Kind kind){return Scene(kind) || kind==Kind::Elements || kind==Kind::Web;}
+Kind SelectedKind(){return selected<0?Kind::None:lib->items[selected].kind;}
+// Logical coordinates shared by the owner-drawn panels and child controls.
+struct SettingsLayout {
+    int w=std::min((totalWidth-66)/2,520),left=(totalWidth-w*2-18)/2,right=left+w+18;
+    int pad=w<400?15:21,inner=w-2*pad,x=left+pad,y=right+pad;
+    int h=std::min(totalHeight-147,494),top=74+(totalHeight-147-h)/4;
+    int bar=top+h+12,step=(h-108)/4,first=top+h-4*step;
+    int col=(inner+12)/3,photo=top+int(h*.155),fields=top+int(h*.46),
+        sound=top+int(h*.735),restore=top+h-std::min(41,h/10);
+    int row(int i)const{return first+step*i+step/2;}
+};
+struct Detail {
+    int pad=totalWidth-split<320?16:22, x=split+pad,w=totalWidth-x-pad;
+    int bottom=totalHeight-61,top=totalHeight<560?73:80;
+    int info=std::min(bottom-141,top+((w+4)*9+8)/16+148);
+    int picH=std::min(((w+4)*9+8)/16,info-top-100),picW=std::min(w+4,(picH*16+8)/9);
+    int title=top+picH+(info-top-picH<116?4:12);
+    RECT cover()const{return Box(x+(w-picW)/2,top,picW,picH);}
+};
+unsigned MonitorChoice();
+int downloaded;
+void PaintSettings(HDC dc) {
+    SettingsLayout p;
+    for(int x:{p.left,p.right}) {
+        RECT r=Box(x,p.top,p.w,p.h);
+        Round(dc,r,faint,14);
+        InflateRect(&r,-1,-1);
+        Round(dc,r,white,13);
+    }
+    int x=p.x,y=p.y,w=p.inner;
+    Text(dc,L"每日随机",Box(x,p.top+9,w-65,30),Heading);
+    wchar_t scope[64];
+    unsigned m=DailyEnabled()?DailyMonitor():MonitorChoice();
+    wchar_t screen[32];
+    if(m>1) StringCchPrintfW(screen,32,L"显示器 %u",m);
+    else StringCchCopyW(screen,32,m?L"主屏幕":L"所有显示器");
+    StringCchPrintfW(scope,64,L"已下载 %d 款 · %ls · 每天零点",downloaded,screen);
+    Text(dc,scope,Box(x,p.top+39,w,22),Caption,muted);
+    auto row=[&](int i,const wchar_t *name,const wchar_t *desc) {
+        int mid=p.row(i);
+        Fill(dc,Box(x,p.first+i*p.step,w,1),faint);
+        Text(dc,name,Box(x,mid-(desc?23:14),w-70,28),Bold);
+        if(desc) Text(dc,desc,Box(x,mid+4,w-65,21),Caption,muted);
+    };
+    row(0,L"使用电池时暂停",L"接通电源后自动恢复");
+    row(1,L"多屏同步暂停",L"任一屏幕被完全遮挡时暂停所有壁纸");
+    row(2,L"开机自启动",undoStartup?nullptr:L"登录时恢复上次的动态壁纸");
+    row(3,L"记住窗口大小",nullptr);
+    Text(dc,L"播放参数",Box(y,p.top+9,w-114,30),Heading);
+    Fill(dc,Box(y,p.photo-6,w,1),faint);
+    wchar_t name[260]=L"尚未选择壁纸";
+    int ph=std::min(68,p.h/7),pw=ph*16/9;
+    auto cover=Box(y,p.photo+5,pw,ph);
+    if(selected>=0) {
+        Title(lib->items[selected],name);
+        Picture(dc,cover,selected,thumbs[Pos(selected)%pageSize]);
+    } else Round(dc,cover,paper);
+    int label=y+pw+12;
+    Text(dc,name,Box(label,p.photo+ph/2-19,w-pw-12,26),Bold);
+    auto kind=SelectedKind();
+    Text(dc,kind==Kind::Video?L"原始帧率和分辨率":selected>=0?Type(lib->items[selected]):L"",
+        Box(label,p.photo+ph/2+7,w-pw-12,22),Caption,muted);
+    const wchar_t* names[]={L"帧率 (FPS)",L"渲染比例 (%)",L"鼠标频率 (Hz)"};
+    const wchar_t* ranges[]={L"1 – 240",L"25 – 100",L"1 – 120"};
+    for(int i=0;i<3;++i) {
+        Text(dc,names[i],Box(y+p.col*i,p.fields-26,p.col-6,24),Caption,muted);
+        Text(dc,ranges[i],Box(y+p.col*i,p.fields+36,p.col-6,22),Caption,muted);
+    }
+    Fill(dc,Box(y,p.sound-32,w,1),faint);
+    Text(dc,L"随系统声音律动",Box(y,p.sound-24,w-60,26),Bold,kind==Kind::Scene?ink:muted);
+    Text(dc,L"适用于支持音频响应的实时场景",Box(y,p.sound+3,w-60,22),Caption,muted);
+    Fill(dc,Box(y,p.restore-28,w,1),faint);
+    Text(dc,L"内置壁纸",Box(y,p.restore-14,w-118,28),Bold);
+    if(*notice) Text(dc,notice,Box(p.left,p.bar,p.w,44),Caption,RGB(174,54,51),DT_WORDBREAK|DT_END_ELLIPSIS);
+}
 void Paint(HDC dc) {
-    Fill(dc,Box(0,0,totalWidth,totalHeight),paper);
-    Fill(dc,Box(666,0,342,totalHeight),white);
-    Fill(dc,Box(665,0,1,totalHeight),faint);
-    Text(dc,L"壁纸库",Box(24,12,103,44),Main);
+    RECT client{};GetClientRect(dialog,&client);
+    Fill(dc,client,paper);
+    Fill(dc,Box(0,0,totalWidth+1,headerHeight-5),white);
+    Fill(dc,Box(0,headerHeight-5,totalWidth,1),faint);
+    int center=int(marker.value+.5f);
+    Round(dc,Box(center-20,56,40,3),accent,2);
+    if(tab==Local) {
+        auto search=Box(searchX,12,searchW,36);
+        Round(dc,search,GetFocus()==Item(IDC_SEARCH)?accent:faint,8);
+        InflateRect(&search,-1,-1);
+        Round(dc,search,white,7);
+        auto lens=Box(searchX+13,22,12,12);
+        Round(dc,lens,muted,6);
+        InflateRect(&lens,-Scale(2),-Scale(2));
+        Round(dc,lens,white,5);
+        for(int n=0;n<6;++n) Fill(dc,Box(searchX+22+n,31+n,2,2),muted);
+    }
+    if(tab==Online) {
+        Text(dc,L"正在打开在线壁纸…",WebBounds(),Normal,muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+        return;
+    }
+    if(tab==Preferences) {PaintSettings(dc);return;}
+    Fill(dc,Box(split+1,61,totalWidth-split,totalHeight-60),white);
+    Fill(dc,Box(split,61,1,totalHeight-60),faint);
     wchar_t count[40]{};
-    StringCchPrintfW(count,40,L"%d 款",filtered);
-    Text(dc,count,Box(119,15,71,42),Normal,muted);
-    Text(dc,L"显示器",Box(690,16,68,35),Bold);
+    StringCchPrintfW(count,40,L"共 %d 款",filtered);
+    Text(dc,count,Box(24,gridBottom+8,82,41),Caption,muted);
     wchar_t pages[40];
-    StringCchPrintfW(pages,40,L"%d / %d",page+1,filtered ? (filtered+8)/9:1);
-    Text(dc,pages,Box(517,567,57,41),Caption,muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+    StringCchPrintfW(pages,40,L"%d / %d",(drag.ghost ? drag.previewPage : page)+1,filtered ? (filtered+pageSize-1)/pageSize:1);
+    Text(dc,pages,Box(split-156,gridBottom+8,65,41),Caption,muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
     if(!filtered) Text(dc,lib->count ? L"没有匹配的壁纸" : L"把文件拖进窗口，添加第一张壁纸",
-             Box(22,170,622,94),Heading,muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-    Fill(dc,Box(24,613,617,1),faint);
-    Text(dc,*notice ? notice : L"双击应用  ·  拖动排序  ·  Delete 移出库，保留原文件",Box(25,616,615,36),Caption,*notice ? accent : muted);
+             Box(20,(gridTop+gridBottom)/2-47,split-40,94),Heading,muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+    if(drag.ghost) {
+        auto edge=[](HDC dc,int x,bool hovering) {
+            Round(dc,Box(x,(gridTop+gridBottom)/2-54,17,108),hovering ? accent : RGB(219,221,248),8);
+            Text(dc,x<24 ? L"‹" : L"›",Box(x,(gridTop+gridBottom)/2-54,17,108),Heading,hovering ? white : accent,
+                 DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+        };
+        if(drag.previewPage>0) edge(dc,3,drag.edge<0);
+        if((drag.previewPage+1)*pageSize<filtered) edge(dc,split-20,drag.edge>0);
+    }
+    Detail d;
+    int x=d.x,w=d.w,y=d.info;
     if(selected>=0) {
         auto& s=lib->items[selected];
-        Picture(dc,Box(689,65,296,167),Pos(selected)%pageSize);
+        Picture(dc,d.cover(),selected,thumbs[Pos(selected)%pageSize]);
         wchar_t title[260];
         Title(s,title);
-        Text(dc,title,Box(690,241,294,36),Heading);
+        Text(dc,title,Box(x,d.title,w,35),Heading);
         auto b=Built(s);
         const wchar_t* hint=b ? b->hint :
-            s.kind==Kind::Video ? L"按源视频帧率静音循环播放。画面等比填充，遮挡后自动暂停。" :
+            s.kind==Kind::Video ? L"按原始帧率静音循环播放。画面等比填充，完全遮挡后自动暂停。" :
             s.kind==Kind::Web ? L"网页自主管理动画帧率。请仅应用来自可信来源的网页。" :
             s.kind==Kind::Animation ? L"按原始帧延时循环。暂停时保留播放位置。" :
             s.kind==Kind::Image ? L"应用后更改 Windows 静态背景，无需后台渲染。" :
             L"使用显卡实时渲染。请仅加载可信着色器。";
-        Text(dc,hint,Box(690,282,294,51),Normal,muted,DT_WORDBREAK|DT_END_ELLIPSIS);
-    } else {
-        Round(dc,Box(689,65,296,167),paper);
-        Text(dc,L"选择要应用的壁纸",Box(689,65,296,167),Normal,muted,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-    }
-    Fill(dc,Box(690,337,294,1),faint);
-    if(selected>=0 && lib->items[selected].kind==Kind::Video) {
+        Text(dc,hint,Box(x,d.title+37,w,y-d.title-44),Normal,muted,DT_WORDBREAK|DT_END_ELLIPSIS);
         auto& t=thumbs[Pos(selected)%pageSize];
-        Text(dc,L"视频信息",Box(690,346,150,32),Bold);
-        wchar_t res[32]=L"原始尺寸",fps[32]=L"原始帧率",length[32]=L"循环";
-        if(t.width && t.height) StringCchPrintfW(res,32,L"%lu×%lu",t.width,t.height);
-        if(t.rate) StringCchPrintfW(fps,32,L"%g FPS",t.rate*.001);
-        if(t.duration) StringCchPrintfW(length,32,L"%.1f 秒",t.duration/10000000.);
-        Text(dc,L"分辨率",Box(690,385,110,22),Caption,muted);
-        Text(dc,L"帧率",Box(812,385,95,22),Caption,muted);
-        Text(dc,L"时长",Box(917,385,67,22),Caption,muted);
-        Text(dc,res,Box(690,410,117,29),Bold);
-        Text(dc,fps,Box(812,410,100,29),Bold);
-        Text(dc,length,Box(917,410,67,29),Bold);
-        Text(dc,L"使用系统媒体引擎解码",Box(691,451,290,26),Caption,muted);
+        Fill(dc,Box(x,y-5,w,1),faint);
+        Text(dc,s.kind==Kind::Video?L"视频信息":Interactive(s.kind)?L"播放参数":L"壁纸信息",
+            Box(x,y,w-94,32),Bold);
+        if(s.kind==Kind::Video) {
+            wchar_t res[32]=L"原始尺寸",fps[32]=L"原始帧率",length[32]=L"循环";
+            if(t.width && t.height) StringCchPrintfW(res,32,L"%lu × %lu",t.width,t.height);
+            if(t.rate) StringCchPrintfW(fps,32,L"%.3g FPS",t.rate*.001);
+            if(t.duration) StringCchPrintfW(length,32,L"%.1f 秒",t.duration/10000000.);
+            int a=w*41/100,c=w*31/100;
+            auto stat=[&](int left,int width,const wchar_t* caption,const wchar_t* value) {
+                Text(dc,caption,Box(left,y+39,width,22),Caption,muted);
+                Text(dc,value,Box(left,y+61,width,26),w<282?Caption:Bold);
+            };
+            stat(x,a,L"分辨率",res);
+            stat(x+a,c,L"帧率",fps);
+            stat(x+a+c,w-a-c,L"时长",length);
+        } else if(Interactive(s.kind)) {
+            auto stat=[&](int i,const wchar_t* caption,int id,const wchar_t* suffix) {
+                int left=x+i*w/3;
+                wchar_t num[16],value[40];
+                GetDlgItemTextW(dialog,id,num,16);
+                StringCchPrintfW(value,40,L"%ls%ls",num,suffix);
+                Text(dc,caption,Box(left,y+39,w/3,22),Caption,muted);
+                Text(dc,value,Box(left,y+61,w/3,26),Bold);
+            };
+            if(IsWindowEnabled(Item(IDC_FPS))) stat(0,L"帧率上限",IDC_FPS,L" FPS");
+            if(IsWindowEnabled(Item(IDC_SCALE))) stat(1,L"渲染比例",IDC_SCALE,L"%");
+            stat(Scene(s.kind)?2:s.kind==Kind::Elements?1:0,L"鼠标频率",IDC_INPUT,L" Hz");
+        } else {
+            Text(dc,Type(s),Box(x,y+39,w,24),Caption,muted);
+            Text(dc,PathFindFileNameW(s.path),Box(x,y+61,w,28),Normal);
+        }
     } else {
-        Text(dc,L"播放设置",Box(690,346,150,32),Bold);
-        Text(dc,L"帧率 (FPS)",Box(690,385,95,22),Caption,muted);
-        Text(dc,L"渲染 (%)",Box(793,385,95,22),Caption,muted);
-        Text(dc,L"鼠标 (Hz)",Box(895,385,95,22),Caption,muted);
+        Round(dc,d.cover(),paper);
+        Text(dc,L"选择要应用的壁纸",d.cover(),Normal,muted,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
     }
-    Fill(dc,Box(690,561,294,1),faint);
-    wchar_t status[300]=L"当前未应用动态壁纸";
-    if(*current) {
-        Source s{};
-        StringCchCopyW(s.path,ARRAYSIZE(s.path),current);
-        wchar_t title[260];
-        Title(s,title);
-        StringCchPrintfW(status,300,L"已应用  ·  %ls",title);
+    if(*notice) Text(dc,notice,Box(x,d.bottom-47,w,45),Caption,RGB(174,54,51),DT_WORDBREAK|DT_END_ELLIPSIS);
+    else if(action==Action::Applied && SelectedKind()!=Kind::Image && (BatteryBlocked() || PlaybackPaused()))
+        Text(dc,PlaybackPaused()?L"已暂停播放":L"使用电池，已暂停播放",Box(x,d.bottom-38,w,28),Caption,muted);
+}
+// Custom order is unfiltered. Preview the insertion without mutating the
+// catalogue, its undo record, or the selected wallpaper until mouse-up.
+int PreviewIndex(int cell) {
+    if(!drag.ghost) return At(cell);
+    int n=drag.previewPage*pageSize+cell;
+    if(n>=filtered || n==drag.to) return -1;
+    if(drag.to>=0) {
+        if(drag.from<=n && n<drag.to) ++n;
+        else if(drag.to<n && n<=drag.from) --n;
     }
-    Text(dc,status,Box(691,564,292,34),Caption,*current ? active : muted);
+    return n;
+}
+Thumbnail& DragCover(int n) {
+    return n/pageSize==page ? thumbs[n%pageSize] : drag.extra[n%(pageSize+1)];
+}
+void CardFace(HDC dc,RECT r,int n,Thumbnail& cover,bool chosen,bool hover) {
+    auto& s=lib->items[n];
+    bool on=!lstrcmpiW(s.path,current);
+    Round(dc,r,chosen ? accent : hover ? RGB(153,158,232) : faint,12);
+    int border=Scale(chosen ? 2:1);
+    InflateRect(&r,-border,-border);
+    Round(dc,r,chosen ? RGB(237,238,255) : white,10);
+    Picture(dc,Box(6,6,cardW-12,cardH-45),n,cover);
+    wchar_t name[260]; Title(s,name);
+    Text(dc,name,Box(12,cardH-38,cardW-(on?72:60),37),Bold,chosen ? accent : ink);
+    Text(dc,on ? L"已应用" : Type(s),Box(cardW-58,cardH-38,46,37),Caption,on ? active : muted,DT_RIGHT|DT_SINGLELINE|DT_VCENTER);
 }
 void Button(const DRAWITEMSTRUCT& item,HDC dc) {
     const int id=int(item.CtlID);
     auto r=item.rcItem;
     bool pressed=item.itemState&ODS_SELECTED,enabled=!(item.itemState&ODS_DISABLED);
     bool hover=id==hot;
-    Fill(dc,r,(id==IDOK || id==IDC_DEFAULTS || id==IDCANCEL) ? white : paper);
+    const bool nav=id==IDC_LOCAL || id==IDC_ONLINE || id==IDC_PREFERENCES;
+    Fill(dc,r,(nav || id==IDOK || id==IDC_DEFAULTS || id==IDC_RESTORE || id==IDC_REVERT_START ||
+               id==IDC_SHUFFLE || id==IDC_PREVIOUS || id==IDC_RESET_SIZE || id==IDC_BROWSE || id==IDC_TUNE) ? white : paper);
+    if(nav) {
+        wchar_t title[24];
+        GetWindowTextW(item.hwndItem,title,24);
+        bool activeTab=navIds[tab]==id;
+        if(hover || pressed) {
+            RECT fill=r;
+            InflateRect(&fill,-Scale(4),-Scale(4));
+            Round(dc,fill,pressed?RGB(230,232,252):paper,8);
+        }
+        Text(dc,title,r,activeTab?Bold:Normal,activeTab?accent:hover?ink:muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+        if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) DrawFocusRect(dc,&r);
+        return;
+    }
     if(id>=IDC_CARD && id<IDC_CARD+pageSize) {
         int cell=id-IDC_CARD,n=At(cell);
         if(n<0) return;
-        auto& s=lib->items[n];
-        bool on=!lstrcmpiW(s.path,current);
-        bool chosen=selected==n;
-        Round(dc,r,id==target ? active : chosen ? accent : hover ? RGB(153,158,232) : faint,12);
-        int border=Scale(chosen || id==target ? 2:1);
-        InflateRect(&r,-border,-border);
-        Round(dc,r,chosen ? RGB(237,238,255) : white,10);
-        Picture(dc,Box(6,6,186,105),cell);
-        wchar_t name[260]; Title(s,name);
-        Text(dc,name,Box(12,112,130,37),Bold,chosen ? accent : ink);
-        Text(dc,on ? L"已应用" : Type(s),Box(140,112,46,37),Caption,on ? active : muted,DT_RIGHT|DT_SINGLELINE|DT_VCENTER);
+        CardFace(dc,r,n,thumbs[cell],selected==n,hover);
+        InflateRect(&r,-Scale(1),-Scale(1));
     } else {
         wchar_t name[48];
         GetWindowTextW(item.hwndItem,name,ARRAYSIZE(name));
-        bool primary=id==IDOK || id==IDC_BROWSE;
+        bool primary=id==IDOK || id==IDC_BROWSE || id==IDC_APPLY_OPTIONS;
         COLORREF bg=primary ? pressed ? RGB(47,43,157) : hover ? RGB(86,85,222) : accent :
                     pressed ? faint : hover ? RGB(230,232,252) : white;
         if(!enabled) bg=RGB(234,237,243);
+        if(id==IDOK && action==Action::Applied) {
+            bg=pressed?RGB(11,85,72):hover?RGB(12,109,84):active;
+            if(hover || (item.itemState&ODS_FOCUS && !(item.itemState&ODS_NOFOCUSRECT)))
+                StringCchCopyW(name,ARRAYSIZE(name),L"✓  已应用   ·   取消应用");
+        }
+        if(id==IDOK && action==Action::Failed) bg=RGB(175,57,65);
         Round(dc,r,primary ? bg : faint,7);
         InflateRect(&r,-1,-1);
         Round(dc,r,bg,7);
-        COLORREF fg=!enabled ? inactive : primary ? white : id==IDC_REMOVE ? RGB(175,57,65) : ink;
+        COLORREF fg=!enabled ? inactive : primary ? white : id==IDC_REMOVE ? RGB(175,57,65) :
+                    id==IDC_TUNE || id==IDC_REVERT_START ? accent : ink;
         Text(dc,name,r,id==IDOK ? Bold:Normal,fg,DT_VCENTER|DT_SINGLELINE|DT_CENTER);
     }
-    if((item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
+    if(!drag.ghost && (item.itemState & ODS_FOCUS) && !(item.itemState & ODS_NOFOCUSRECT)) {
         InflateRect(&r,-3,-3);
         DrawFocusRect(dc,&r);
     }
@@ -318,47 +535,82 @@ void SetOptions(const Options& o,bool global) {
     Send(IDC_INPUT_SPIN,UDM_SETPOS32,0,o.inputHz);
     CheckDlgButton(dialog,IDC_AUDIO,o.audio?BST_CHECKED:BST_UNCHECKED);
     CheckDlgButton(dialog,IDC_GLOBAL,global?BST_CHECKED:BST_UNCHECKED);
+    RefreshSwitches();
 }
 void Enable(int id,bool on){EnableWindow(Item(id),on);}
+void RefreshGrid() {
+    StopCardMotion();
+    const int p=drag.ghost ? drag.previewPage : page;
+    Enable(IDC_PREV,p>0);
+    Enable(IDC_NEXT,(p+1)*pageSize<filtered);
+    for(int c=0;c<pageSize;++c) {
+        HWND w=Item(IDC_CARD+c);
+        if(p*pageSize+c<filtered) {
+            if(!drag.ghost) {
+                wchar_t title[260];Title(lib->items[At(c)],title);
+                SetWindowTextW(w,title);
+            }
+            ShowWindow(w,tab==Local?SW_SHOWNOACTIVATE:SW_HIDE);
+            InvalidateRect(w,nullptr,FALSE);
+        } else {
+            ShowWindow(w,SW_HIDE);
+            if(!drag.ghost) thumbs[c].Reset();
+        }
+    }
+    RECT panel=Box(0,headerHeight,split,totalHeight-headerHeight);
+    InvalidateRect(dialog,&panel,FALSE);
+}
+void SetAction(Action next) {
+    action=next;
+    const wchar_t* label=next==Action::Applied?L"✓  已应用":
+        next==Action::Applying?L"正在应用…":next==Action::Cancelling?L"正在取消…":
+        next==Action::Failed?L"应用失败 · 重试":L"应用壁纸";
+    SetWindowTextW(Item(IDOK),label);
+    SetWindowTextW(Item(IDC_APPLY_OPTIONS),next==Action::Applied?L"应用更改":
+                   next==Action::Applying?label:next==Action::Failed?L"重试":L"应用壁纸");
+    for(int id:{IDOK,IDC_APPLY_OPTIONS}) {
+        InvalidateRect(Item(id),nullptr,FALSE);
+        if(next==Action::Applying || next==Action::Cancelling) UpdateWindow(Item(id));
+    }
+}
+unsigned ShuffleTarget(){return DailyEnabled()?DailyMonitor():MonitorChoice();}
+void SyncRandom() {
+    downloaded=0;
+    bool other=false;
+    unsigned target=ShuffleTarget();
+    for(int i=0;i<lib->count;++i) {
+        auto& s=lib->items[i];
+        if(!IsDownloaded(s)) continue;
+        ++downloaded;
+        if(target!=MonitorChoice() || lstrcmpiW(s.path,current)) other=true;
+    }
+    Enable(IDC_DAILY,DailyEnabled() || downloaded>0);
+    Enable(IDC_SHUFFLE,other || !downloaded);
+    SetWindowTextW(Item(IDC_SHUFFLE),downloaded?L"换一张":L"浏览在线壁纸");
+    Enable(IDC_PREVIOUS,CanUndoShuffle(target));
+    CheckDlgButton(dialog,IDC_DAILY,DailyEnabled()?BST_CHECKED:BST_UNCHECKED);
+}
 void Select(int index) {
     int p=Pos(index);
     if(p<0) p=filtered?0:-1;
     page=p<0 ? 0:p/pageSize;
     selected=p<0 ? -1:order[p];
-    Kind kind=selected<0?Kind::None:lib->items[selected].kind;
-    bool scene=kind==Kind::Scene || kind==Kind::Pendulum;
-    bool input=scene || kind==Kind::Web || kind==Kind::Elements;
-    int show=kind==Kind::Video?SW_HIDE:SW_SHOWNOACTIVATE;
-    ShowWindow(Item(IDC_DEFAULTS),show);
-    ShowWindow(Item(IDC_AUDIO),show);
+    auto kind=SelectedKind();
+    const bool enabled[]={Scene(kind)||kind==Kind::Elements,Scene(kind),Interactive(kind)};
     for(int i=0;i<3;++i) {
-        ShowWindow(Item(IDC_FPS+i),show);
-        ShowWindow(Item(IDC_FPS_SPIN+i),show);
-        Enable(IDC_FPS+i,i==2?input:scene);
-        Enable(IDC_FPS_SPIN+i,i==2?input:scene);
+        Enable(IDC_FPS+i,enabled[i]);
+        Enable(IDC_FPS_SPIN+i,enabled[i]);
     }
     Enable(IDC_AUDIO,kind==Kind::Scene);
+    Enable(IDC_APPLY_OPTIONS,selected>=0 && Interactive(kind));
+    ShowWindow(Item(IDC_TUNE),tab==Local && Interactive(kind)?SW_SHOWNA:SW_HIDE);
+    SetAction(selected>=0 && !lstrcmpiW(current,lib->items[selected].path)?Action::Applied:Action::Ready);
+    if(tab==Preferences) SyncRandom();
     Enable(IDOK,selected>=0);
     Enable(IDC_REMOVE,selected>=0);
-    Enable(IDC_UP,CanMove() && selected>0);
-    Enable(IDC_DOWN,CanMove() && selected>=0 && selected+1<lib->count);
     Enable(IDC_UNDO,lib->CanUndo());
-    Enable(IDC_PREV,page>0);
-    Enable(IDC_NEXT,(page+1)*pageSize<filtered);
-    for(int c=0;c<pageSize;++c) {
-        int n=At(c);
-        HWND w=Item(IDC_CARD+c);
-        if(n>=0) {
-            wchar_t title[260];Title(lib->items[n],title);
-            SetWindowTextW(w,title);
-            ShowWindow(w,SW_SHOWNOACTIVATE);
-            InvalidateRect(w,nullptr,FALSE);
-        } else {
-            ShowWindow(w,SW_HIDE);
-            thumbs[c].Reset();
-        }
-    }
-    Notify(CanMove() ? L"" : L"切回自定义顺序并清空搜索，即可拖动排序。");
+    RefreshGrid();
+    Notify();
 }
 int __cdecl Compare(const void* x,const void* y) {
     auto& a=lib->items[*static_cast<const int*>(x)];
@@ -403,8 +655,8 @@ void LoadDisplay() {
     Rebuild(pos);
     if(count!=lib->count) Save();
 }
-void Apply() {
-    if(selected<0) return;
+bool Apply() {
+    if(selected<0 || action==Action::Applying || action==Action::Cancelling) return false;
     Options options;
     unsigned* values[]={&options.fps,&options.scale,&options.inputHz};
     for(int i=0;i<3;++i) {
@@ -412,22 +664,62 @@ void Apply() {
         BOOL bad=FALSE;
         *values[i]=unsigned(Send(IDC_FPS_SPIN+i,UDM_GETPOS32,0,LPARAM(&bad)));
         if(bad) {
+            SwitchTab(Preferences);
             Notify(L"请输入有效数值。帧率 1–240，渲染比例 25–100，鼠标 1–120。");
             SetFocus(Item(IDC_FPS+i));
-            return;
+            return false;
         }
     }
     options.audio=IsWindowEnabled(Item(IDC_AUDIO)) && IsDlgButtonChecked(dialog,IDC_AUDIO)==BST_CHECKED;
     bool global=IsDlgButtonChecked(dialog,IDC_GLOBAL)==BST_CHECKED;
     Source s=lib->items[selected];
-    if(!ApplySource(MonitorChoice(),s.path,options,global)) return;
+    SetAction(Action::Applying);
+    if(!ApplySource(MonitorChoice(),s.path,options,global)) {
+        if(dialog) {
+            Source actual{};
+            ReadOptions(MonitorChoice(),actual,options,global);
+            StringCchCopyW(current,ARRAYSIZE(current),actual.path);
+            RefreshGrid();
+            SetAction(Action::Failed);
+        }
+        return false;
+    }
+    if(!dialog) return true;
     StringCchCopyW(current,ARRAYSIZE(current),s.path);
     Select(selected);
-    Notify(L"已应用。双击其他壁纸即可切换，关闭窗口后继续播放。");
+    return true;
+}
+void ToggleWallpaper() {
+    if(selected<0 || action==Action::Applying || action==Action::Cancelling) return;
+    if(action!=Action::Applied) { Apply(); return; }
+    Source expected=lib->items[selected];
+    SetAction(Action::Cancelling);
+    bool ok=CancelSource(MonitorChoice(),expected);
+    if(!dialog) return;
+    Source actual{};
+    Options o;
+    bool global;
+    ReadOptions(MonitorChoice(),actual,o,global);
+    StringCchCopyW(current,ARRAYSIZE(current),actual.path);
+    Select(selected);
+    if(!ok) Notify(L"无法撤下壁纸，请检查当前桌面和原图是否可用。");
 }
 void Move(int from,int to) {
     if(!CanMove() || from<0 || from==to || !lib->Move(from,to)) return;
-    ClearCovers();
+    if(from/pageSize==page && to/pageSize==page) {
+        // Reuse the shell thumbnails that have already been drawn on this page.
+        const int step=to>from?1:-1;
+        auto lifted=thumbs[from%pageSize];
+        for(int i=from;i!=to;i+=step) {
+            auto& t=thumbs[i%pageSize];
+            t=thumbs[(i+step)%pageSize];
+            if(t.index==i+step) t.index=i;
+            else t.Reset();
+        }
+        thumbs[to%pageSize]=lifted;
+        if(lifted.index==from) thumbs[to%pageSize].index=to;
+        else thumbs[to%pageSize].Reset();
+    } else ClearCovers();
     Rebuild(to);
     Save();
 }
@@ -441,14 +733,12 @@ void Remove() {
     ClearCovers();
     Rebuild(-1);
     if(filtered) Select(order[i<filtered?i:filtered-1]);
-    Notify(L"已移出壁纸库，原文件保留。可按 Ctrl+Z 撤销。");
     Save();
 }
 void Undo() {
     int i=lib->Undo();
     if(i<0) return;
     ClearSearch(); ClearCovers(); Rebuild(i);
-    Notify(L"已恢复移除的壁纸。");
     Save();
 }
 void Page(int delta) {
@@ -465,19 +755,21 @@ struct Import {
         if(n>=0) last=n;
         else {++failed;error=issue?issue:L"库已满，最多 512 张。";}
     }
-    void Finish() {
+    bool Finish(bool apply=false) {
         if(last<0) {
             MessageBoxW(dialog,error?error:L"无法添加该路径。",L"WispWall",MB_ICONWARNING);
-            return;
+            return false;
         }
+        if(!apply && tab!=Local) SwitchTab(Local);
         ClearSearch();Rebuild(last);
-        wchar_t line[96];
-        if(!failed && oldCount==lib->count) Notify(L"这张壁纸已在库中，已为你选中。");
-        else {
-            StringCchPrintfW(line,96,L"新增 %d 张壁纸，跳过 %d 项。双击即可应用。",lib->count-oldCount,failed);
+        if(failed) {
+            wchar_t line[96];
+            StringCchPrintfW(line,96,L"未能导入 %d 项。%ls",failed,error?error:L"");
             Notify(line);
-            Save();
         }
+        bool ok=!apply || Apply();
+        if(oldCount!=lib->count) Save();
+        return ok;
     }
 };
 void Browse() {
@@ -519,128 +811,471 @@ void Drop(HDROP drop) {
     }
     DragFinish(drop); imp.Finish();
 }
-int CardAt(POINT p) {
-    ScreenToClient(dialog,&p);
-    auto hit=ChildWindowFromPointEx(dialog,p,CWP_SKIPINVISIBLE);
-    int id=hit ? GetDlgCtrlID(hit) : -1;
-    return id>=IDC_CARD && id<IDC_CARD+pageSize ? id:-1;
+void Highlight(int id) {
+    if(id==hot) return;
+    if(hot>=0) InvalidateRect(Item(hot),nullptr,FALSE);
+    hot=id;
+    if(hot>=0) InvalidateRect(Item(hot),nullptr,FALSE);
 }
-void Highlight(int& slot,int id) {
-    if(id==slot) return;
-    if(slot>=0) InvalidateRect(Item(slot),nullptr,FALSE);
-    slot=id;
-    if(slot>=0) InvalidateRect(Item(slot),nullptr,FALSE);
+#include "drag_motion.h"
+
+void FinishDrag(bool drop=false) {
+    drag.pressed=-1;
+    if(!drag.ghost) return;
+    const int from=drag.from,to=drag.to;
+    KillTimer(dialog,turnTimer);
+    const bool commit=drop && to>=0 && CanMove();
+    motion.Land(commit?to:from,!commit);
+    for(auto& t:drag.extra) t.Reset();
+    drag={};
+    if(GetCapture()==dialog) ReleaseCapture();
+    SetCursor(LoadCursorW(nullptr,IDC_ARROW));
+    if(commit) {
+        if(from==to) Select(to);
+        else Move(from,to);
+        SetFocus(Item(IDC_CARD+to%pageSize));
+    } else RefreshGrid();
+    motion.committing=false;
+    motion.Repaint();
+    if(!motion.ticking) StopCardMotion();
+}
+void PositionDrag(POINT p,int delta=0) {
+    const int previous=drag.previewPage;
+    const bool moved=drag.to==-2 || drag.pointer.x!=p.x || drag.pointer.y!=p.y;
+    if(!moved && !delta) return;
+    if(previous+delta>=0 && (previous+delta)*pageSize<filtered) drag.previewPage+=delta;
+    drag.pointer=p;
+    int to=-1,edge=0;
+    RECT grid=Box(0,headerHeight,split,gridBottom-headerHeight);
+    if(PtInRect(&grid,p)) {
+        int prior=drag.to!=-1 && previous==drag.previewPage ?
+            (drag.to<0 ? drag.from : drag.to)%pageSize : -1;
+        int col=CardMotion::Cell(p.x,gridLeft,strideX,cardW,columns,prior<0?-1:prior%columns);
+        int row=CardMotion::Cell(p.y,gridTop,strideY,cardH,rows,prior<0?-1:prior/columns);
+        int slot=row*columns+col;
+        to=drag.previewPage*pageSize+(slot<pageSize ? slot : pageSize-1);
+        if(to>=filtered) to=filtered-1;
+        if(p.x<Scale(gridLeft<24?gridLeft:24) && drag.previewPage>0) edge=-1;
+        int right=CardMotion::Right();
+        if(p.x>=Scale(right>split-24?right:split-24) && (drag.previewPage+1)*pageSize<filtered) edge=1;
+    }
+    if(drag.edge!=edge) {
+        RECT markers=Box(0,headerHeight,gridLeft,gridBottom-headerHeight);
+        if(drag.edge<0 || edge<0) InvalidateRect(dialog,&markers,FALSE);
+        markers.left=Scale(CardMotion::Right());
+        markers.right=Scale(split);
+        if(drag.edge>0 || edge>0) InvalidateRect(dialog,&markers,FALSE);
+        KillTimer(dialog,turnTimer);
+        drag.edge=edge;
+        if(edge) SetTimer(dialog,turnTimer,550,nullptr);
+    }
+    SetCursor(LoadCursorW(nullptr,to<0?IDC_NO:IDC_SIZEALL));
+    // Only page changes need to update the native buttons beneath the overlay.
+    bool newPage=drag.to==-2 || previous!=drag.previewPage;
+    if(drag.to!=to || newPage) {
+        if(!newPage) {
+            if(drag.to>=0) motion.TrackSlot(drag.to%pageSize);
+            if(to>=0) motion.TrackSlot(to%pageSize);
+        }
+        drag.to=to;
+        motion.Arrange(CardMotion::Now());
+        if(newPage) RefreshGrid();
+    }
+    motion.Repaint(!newPage);
+}
+void BeginDrag(HWND card,POINT p) {
+    drag.from=At(drag.pressed-IDC_CARD);
+    drag.pressed=-1;
+    if(drag.from<0 || !CanMove() || filtered<2) return;
+    drag.previewPage=page;
+    MapWindowPoints(card,dialog,&p,1);
+    // Transfer capture so that hiding a card on a shorter page cannot abort a drag.
+    SetCapture(dialog);
+    if(GetCapture()!=dialog) return;
+    StopCardMotion();
+    RECT area=CardMotion::Area();
+    HWND layer=CreateWindowExW(0,L"Static",nullptr,WS_CHILD|WS_DISABLED,
+        area.left,area.top,area.right-area.left,area.bottom-area.top,dialog,HMENU(IDC_DRAG),GetModuleHandleW(nullptr),nullptr);
+    if(!layer || !motion.Init() || !SetWindowSubclass(layer,MotionProc,1,0)) {
+        if(layer) DestroyWindow(layer);
+        motion.Clear();
+        ReleaseCapture();
+        return;
+    }
+    drag.ghost=motion.layer=layer;
+    Highlight(-1);
+    // Absorb the dead zone during lift-off without adding lag to subsequent moves.
+    int slot=drag.from%pageSize;
+    int dx=p.x-drag.anchor.x-Scale(gridLeft+(slot%columns)*strideX);
+    int dy=p.y-drag.anchor.y-Scale(gridTop+(slot/columns)*strideY);
+    if(abs(dx)<=Scale(16) && abs(dy)<=Scale(16)) motion.pickup={dx,dy};
+    drag.to=-2; // force the initial repaint even when dragged outside the grid
+    PositionDrag(p);
+    motion.raisedAt=CardMotion::Now();
+    if(motion.until<motion.raisedAt+135) motion.until=motion.raisedAt+135;
+    SetWindowPos(layer,HWND_TOP,0,0,0,0,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOSIZE|SWP_SHOWWINDOW);
+    motion.Repaint();
+}
+int DragThreshold(int metric) {
+    int system=GetSystemMetricsForDpi(metric,dpi);
+    return system>Scale(8) ? system : Scale(8);
 }
 LRESULT CALLBACK ButtonProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR id,DWORD_PTR) {
-    if(msg==WM_MOUSEMOVE) {
+    if(msg==WM_MOUSEMOVE && !drag.ghost) {
         if(hot!=int(id)) {
-            Highlight(hot,int(id));
+            Highlight(int(id));
             TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,w,0};
             TrackMouseEvent(&t);
         }
-        if(drag==int(id) && (a&MK_LBUTTON)) {
+        if(drag.pressed==int(id) && (a&MK_LBUTTON)) {
             POINT p{GET_X_LPARAM(b),GET_Y_LPARAM(b)};
-            ClientToScreen(w,&p);
-            int other=CardAt(p);
-            Highlight(target,other==int(id)?-1:other);
+            if(abs(p.x-drag.anchor.x)>=DragThreshold(SM_CXDRAG) ||
+               abs(p.y-drag.anchor.y)>=DragThreshold(SM_CYDRAG)) {
+                BeginDrag(w,p);
+                if(drag.ghost) return 0;
+            }
         }
     }
-    if(msg==WM_MOUSELEAVE && hot==int(id)) Highlight(hot,-1);
+    if(msg==WM_MOUSELEAVE && hot==int(id)) Highlight(-1);
     if(msg==WM_SETCURSOR && LOWORD(b)==HTCLIENT) {
         SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
     }
-    if(msg==WM_LBUTTONDOWN && id>=IDC_CARD && CanMove()) drag=int(id);
-    if(msg==WM_LBUTTONUP && drag==int(id)) {
-        int from=At(drag-IDC_CARD),to=At(target-IDC_CARD);
-        drag=-1;Highlight(target,-1);
-        auto r=DefSubclassProc(w,msg,a,b);
-        if(to>=0) Move(from,to);
-        return r;
+    if(msg==WM_LBUTTONDOWN && id>=IDC_CARD && id<UINT_PTR(IDC_CARD+pageSize)) {
+        StopCardMotion();
+        if(CanMove()) {
+            drag.pressed=int(id);
+            drag.anchor={GET_X_LPARAM(b),GET_Y_LPARAM(b)};
+        }
     }
-    if(msg==WM_CAPTURECHANGED && drag==int(id)) {drag=-1;Highlight(target,-1);}
+    if((msg==WM_LBUTTONUP || msg==WM_CAPTURECHANGED || msg==WM_CANCELMODE) &&
+       drag.pressed==int(id)) drag.pressed=-1;
     return DefSubclassProc(w,msg,a,b);
 }
-void Layout(UINT requested,const RECT* suggested=nullptr) {
-    MONITORINFO mi{sizeof(MONITORINFO),{},{},0};
-    GetMonitorInfoW(MonitorFromWindow(dialog,MONITOR_DEFAULTTONEAREST),&mi);
-    RECT area=mi.rcWork;
-    dpi=int(requested);
-    RECT window;
-    do {
-        window=Box(0,0,totalWidth,totalHeight);
-        AdjustWindowRectExForDpi(&window,GetWindowLongW(dialog,GWL_STYLE),FALSE,
-                                 GetWindowLongW(dialog,GWL_EXSTYLE),requested);
-        if(window.right-window.left<=area.right-area.left &&
-           window.bottom-window.top<=area.bottom-area.top) break;
-    }while(--dpi>60);
-    int width=window.right-window.left,height=window.bottom-window.top;
-    int x=suggested ? suggested->left:area.left+(area.right-area.left-width)/2;
-    int y=suggested ? suggested->top:area.top+(area.bottom-area.top-height)/2;
-    SetWindowPos(dialog,nullptr,x,y,width,height,SWP_NOZORDER|SWP_NOACTIVATE);
-    int sizes[]={15,13,15,21,26};
-    HFONT old[FontCount];
-    for(int i=0;i<FontCount;++i) {
-        old[i]=fonts[i];
-        fonts[i]=CreateFontW(-Scale(sizes[i]),0,0,0,i>=Bold?FW_SEMIBOLD:FW_NORMAL,FALSE,FALSE,FALSE,
-            DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
+// Keep the native checkbox's keyboard, screen reader and hit-test behavior.
+// Only the actual switch is clickable, never the descriptive label beside it.
+LRESULT CALLBACK SwitchProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR index,DWORD_PTR) {
+    if(msg==WM_ERASEBKGND) return TRUE;
+    if(msg==WM_PAINT || msg==WM_PRINTCLIENT) {
+        PAINTSTRUCT ps{};
+        auto target=msg==WM_PAINT?BeginPaint(w,&ps):HDC(a);
+        RECT r{};
+        GetClientRect(w,&r);
+        auto dc=CreateCompatibleDC(target);
+        auto image=CreateCompatibleBitmap(target,r.right,r.bottom);
+        auto old=SelectObject(dc,image);
+        Fill(dc,r,white);
+        bool enabled=IsWindowEnabled(w);
+        float x=knobs[index].value;
+        auto mix=[x](int a,int b){return int(a+(b-a)*x);};
+        int left=(r.right-Scale(44))/2,top=(r.bottom-Scale(24))/2;
+        RECT track={left,top,left+Scale(44),top+Scale(24)};
+        Round(dc,track,enabled?RGB(mix(182,72),mix(190,69),mix(207,201)):faint,12);
+        left+=Scale(3)+int(x*Scale(20)+.5f);top+=Scale(3);
+        RECT dot={left,top,left+Scale(18),top+Scale(18)};
+        Round(dc,dot,white,9);
+        if(GetFocus()==w && !(SendMessageW(w,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS)) DrawFocusRect(dc,&r);
+        BitBlt(target,0,0,r.right,r.bottom,dc,0,0,SRCCOPY);
+        SelectObject(dc,old); DeleteObject(image); DeleteDC(dc);
+        if(msg==WM_PAINT) EndPaint(w,&ps);
+        return 0;
     }
+    if(msg==WM_SETCURSOR) {SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;}
+    return DefSubclassProc(w,msg,a,b);
+}
+void TabControls() {
+    for(int id:localIds) {
+        bool visible=tab==Local && (id!=IDC_TUNE || Interactive(SelectedKind()));
+        ShowWindow(Item(id),visible?SW_SHOWNA:SW_HIDE);
+    }
+    for(int id:prefIds) ShowWindow(Item(id),tab==Preferences?SW_SHOWNA:SW_HIDE);
+    ShowWindow(Item(IDC_BACK),tab==Preferences?SW_SHOWNA:SW_HIDE);
+    ShowWindow(Item(IDC_REVERT_START),tab==Preferences && undoStartup?SW_SHOWNA:SW_HIDE);
+    for(int id:navIds) InvalidateRect(Item(id),nullptr,FALSE);
+}
+// Keep the system dropdown and keyboard semantics. The closed field shares
+// the toolbar geometry, colors and focus treatment with the search control.
+LRESULT CALLBACK ChoiceProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR) {
+    if(msg==WM_ERASEBKGND) return TRUE;
+    if(msg==WM_PAINT || msg==WM_PRINTCLIENT) {
+        PAINTSTRUCT ps{};
+        HDC dc=msg==WM_PAINT?BeginPaint(w,&ps):HDC(a);
+        RECT r{};GetClientRect(w,&r);
+        bool focus=GetFocus()==w || SendMessageW(w,CB_GETDROPPEDSTATE,0,0);
+        Fill(dc,r,white);
+        Round(dc,r,focus?accent:faint,7);
+        InflateRect(&r,-1,-1);
+        Round(dc,r,white,6);
+        wchar_t text[128]{};
+        GetWindowTextW(w,text,128);
+        if(GetDlgCtrlID(w)==IDC_MONITOR && r.right<Scale(180)) {
+            auto label=wcsstr(text,L"    ");
+            if(label) *label=0;
+        }
+        auto arrow=r;
+        arrow.left=r.right-Scale(28);
+        Text(dc,L"⌄",arrow,Normal,muted,DT_SINGLELINE|DT_CENTER|DT_VCENTER);
+        r.left+=Scale(9);r.right=arrow.left;
+        Text(dc,text,r,Caption,ink);
+        if(msg==WM_PAINT) EndPaint(w,&ps);
+        return 0;
+    }
+    if(msg==WM_SETCURSOR && LOWORD(b)==HTCLIENT) {
+        SetCursor(LoadCursorW(nullptr,IDC_HAND));
+        return TRUE;
+    }
+    auto result=DefSubclassProc(w,msg,a,b);
+    if(msg==WM_SETFOCUS || msg==WM_KILLFOCUS || msg==CB_SETCURSEL || msg==CB_SHOWDROPDOWN)
+        InvalidateRect(w,nullptr,FALSE);
+    return result;
+}
+void StepChrome() {
+    auto now=GetTickCount64();
+    bool active=false;
+    if(marker.Step(now)) {
+        RECT r=Box(0,54,287,6);
+        InvalidateRect(dialog,&r,FALSE);
+        active=marker.since!=0;
+    }
+    for(int i=0;i<switchCount;++i) if(knobs[i].Step(now)) {
+        InvalidateRect(Item(switchIds[i]),nullptr,FALSE);
+        active|=knobs[i].since!=0;
+    }
+    if(!active) KillTimer(dialog,chromeTimer);
+}
+struct WindowSize {
+    DWORD width=defaultWidth,height=defaultHeight,maximized=0,remember=1;
+    bool Valid()const {
+        return width>=minWidth && width<=32768 && height>=minHeight && height<=32768 &&
+               maximized<=1 && remember<=1;
+    }
+} normalBounds;
+constexpr auto viewKey=L"Software\\WispWall";
+void ReadSize() {
+    normalBounds={};
+    WindowSize saved;
+    DWORD n=sizeof(saved);
+    if(!catalogFile && RegGetValueW(HKEY_CURRENT_USER,viewKey,L"WindowSize1",RRF_RT_REG_BINARY,
+             nullptr,&saved,&n)==ERROR_SUCCESS && n==sizeof(saved) && saved.Valid())
+        normalBounds=saved;
+    rememberSize=normalBounds.remember!=0;
+    if(!rememberSize) normalBounds={};
+    openMaximized=normalBounds.maximized!=0;
+}
+bool StoreSize() {
+    if(catalogFile) return true;
+    WindowSize save=rememberSize?normalBounds:WindowSize{};
+    save.remember=rememberSize;
+    return RegSetKeyValueW(HKEY_CURRENT_USER,viewKey,L"WindowSize1",REG_BINARY,&save,sizeof(save))==ERROR_SUCCESS;
+}
+SIZE OuterSize(int width,int height,UINT density) {
+    RECT r=Box(0,0,width,height);
+    AdjustWindowRectExForDpi(&r,GetWindowLongW(dialog,GWL_STYLE),FALSE,GetWindowLongW(dialog,GWL_EXSTYLE),density);
+    return {r.right-r.left,r.bottom-r.top};
+}
+void MeasureGrid() {
+    split=totalWidth-std::clamp((totalWidth*34+50)/100,270,500);
+    gridBottom=totalHeight-70;
+    const int usable=split-47,space=gridBottom-gridTop;
+    // At a fixed height, widening the window should not remove a whole
+    // row because each cover grew one pixel taller.
+    int fitRows=std::clamp((space+14)/163,2,8);
+    int maxHeight=(space+14)/fitRows-14;
+    int maxWidth=(maxHeight-45)*16/9+12;
+    columns=std::clamp((usable+12+95)/210,2,8);
+    cardW=std::min({(usable+12)/columns-12,maxWidth,320});
+    cardH=((cardW-12)*9+8)/16+45;
+    rows=std::clamp((space+14)/(cardH+14),2,8);
+    strideX=cardW+12;
+    strideY=cardH+14;
+    gridLeft=(split-columns*strideX+12)/2;
+    pageSize=columns*rows;
+    page=selected>=0?std::max(Pos(selected),0)/pageSize:0;
+}
+void Arrange(bool rebuild=false) {
+    if(arranging || IsIconic(dialog)) return;
+    RECT bounds{};GetClientRect(dialog,&bounds);
+    if(!bounds.right || !bounds.bottom) return;
+    arranging=true;
+    const int focus=GetDlgCtrlID(GetFocus());
+    if(ready) { FinishDrag(); StopCardMotion(); }
+    totalWidth=std::max(minWidth,MulDiv(bounds.right,96,dpi));
+    totalHeight=std::max(minHeight,MulDiv(bounds.bottom,96,dpi));
+    normalBounds.maximized=IsZoomed(dialog)!=FALSE;
+    if(!normalBounds.maximized) {normalBounds.width=totalWidth; normalBounds.height=totalHeight;}
+    int oldPage=page,oldSize=pageSize;
+    MeasureGrid();
+    HFONT old[FontCount]{};
+    if(rebuild) {
+        int sizes[]={15,13,15,21,26};
+        for(int i=0;i<FontCount;++i) {
+            old[i]=fonts[i];
+            fonts[i]=CreateFontW(-Scale(sizes[i]),0,0,0,i>=Bold?FW_SEMIBOLD:FW_NORMAL,FALSE,FALSE,FALSE,
+                DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
+        }
+    }
+    HDWP moves=BeginDeferWindowPos(pageSize+34);
     auto control=[&](int id,const wchar_t* cls,const wchar_t* label,DWORD style,int l,int t,int w,int h,DWORD ex=0){
         HWND child=Item(id);
-        if(!child) {
-            child=CreateWindowExW(ex,cls,label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|style,
+        bool create=!child;
+        if(create) {
+            child=CreateWindowExW(ex,cls,label,WS_CHILD|WS_TABSTOP|WS_CLIPSIBLINGS|style,
                 0,0,0,0,dialog,HMENU(INT_PTR(id)),GetModuleHandleW(nullptr),nullptr);
             if(!lstrcmpW(cls,L"Button") && (style&BS_TYPEMASK)==BS_OWNERDRAW)
                 SetWindowSubclass(child,ButtonProc,id,0);
+            if(!lstrcmpW(cls,L"ComboBox")) SetWindowSubclass(child,ChoiceProc,id,0);
         }
-        SendMessageW(child,WM_SETFONT,WPARAM(fonts[Normal]),FALSE);
-        SetWindowPos(child,nullptr,Scale(l),Scale(t),Scale(w),Scale(h),SWP_NOACTIVATE|SWP_NOZORDER);
+        if(rebuild || create) SendMessageW(child,WM_SETFONT,WPARAM(fonts[Normal]),FALSE);
+        constexpr auto flags=SWP_NOACTIVATE|SWP_NOZORDER;
+        if(moves) moves=DeferWindowPos(moves,child,nullptr,Scale(l),Scale(t),Scale(w),Scale(h),flags);
+        if(!moves) SetWindowPos(child,nullptr,Scale(l),Scale(t),Scale(w),Scale(h),flags);
     };
     auto button=[&](int id,const wchar_t* label,int x,int y,int w,int h) {
         control(id,L"Button",label,BS_OWNERDRAW|BS_NOTIFY,x,y,w,h);
     };
-    control(IDC_SEARCH,L"Edit",L"",ES_AUTOHSCROLL,177,20,191,29,WS_EX_CLIENTEDGE);
-    control(IDC_SORT,L"ComboBox",L"",CBS_DROPDOWNLIST|WS_VSCROLL,382,20,128,145);
-    button(IDC_BROWSE,L"＋ 添加壁纸",523,16,119,37);
-    for(int i=0;i<pageSize;++i) button(IDC_CARD+i,L"",24+(i%3)*210,73+(i/3)*164,198,150);
-    button(IDC_UP,L"前移",24,572,64,31);
-    button(IDC_DOWN,L"后移",95,572,64,31);
-    button(IDC_REMOVE,L"移除",166,572,64,31);
-    button(IDC_UNDO,L"撤销",237,572,64,31);
-    button(IDC_RESTORE,L"恢复内置",310,572,94,31);
-    button(IDC_PREV,L"上一页",449,572,68,31);
-    button(IDC_NEXT,L"下一页",574,572,68,31);
-    control(IDC_MONITOR,L"ComboBox",L"",CBS_DROPDOWNLIST|WS_VSCROLL,761,20,224,225);
-    button(IDC_DEFAULTS,L"恢复默认",896,347,87,30);
+    bool narrow=totalWidth<870,compact=totalWidth<980;
+    int addW=compact?86:112,addX=totalWidth-20-addW;
+    int monitorW=compact?154:202,monitorX=addX-12-monitorW;
+    int sortW=compact?112:132,sortX=monitorX-(compact?10:20)-sortW;
+    navLeft[0]=narrow?8:16;
+    navWidth[0]=navWidth[1]=narrow?68:96;
+    navWidth[2]=narrow?60:72;
+    navLeft[1]=navLeft[0]+navWidth[0];navLeft[2]=navLeft[1]+navWidth[1];
+    marker.Set(float(navLeft[tab]+navWidth[tab]/2),false);
+    searchX=navLeft[2]+navWidth[2]+(narrow?8:17);
+    int lastSearchW=searchW;
+    searchW=std::min(430,sortX-searchX-13);
+    searchX=sortX-searchW-13;
+    const wchar_t* tabs[]={narrow?L"本地":L"本地壁纸",narrow?L"在线":L"在线壁纸",L"设置"};
     for(int i=0;i<3;++i) {
-        int left=690+i*102;
-        control(IDC_FPS+i,L"Edit",L"",ES_NUMBER|ES_AUTOHSCROLL,left,410,66,29,WS_EX_CLIENTEDGE);
-        control(IDC_FPS_SPIN+i,UPDOWN_CLASSW,L"",UDS_SETBUDDYINT|UDS_ARROWKEYS,left+65,410,25,29);
-        Send(IDC_FPS_SPIN+i,UDM_SETBUDDY,WPARAM(Item(IDC_FPS+i)));
-        Send(IDC_FPS_SPIN+i,UDM_SETRANGE32,i==1 ? 25:1,i==0?240:i==1?100:120);
-        Send(IDC_FPS+i,EM_SETLIMITTEXT,3);
+        button(navIds[i],tabs[i],navLeft[i],6,navWidth[i],46);
+        if(rebuild || GetWindowTextLengthW(Item(navIds[i]))!=int(wcslen(tabs[i])))
+            SetWindowTextW(Item(navIds[i]),tabs[i]);
     }
-    control(IDC_AUDIO,L"Button",L"随系统声音律动",BS_AUTOCHECKBOX,691,451,290,26);
-    control(IDC_GLOBAL,L"Button",L"任一屏被完全遮挡时暂停全部",BS_AUTOCHECKBOX,691,486,290,26);
-    control(IDC_STARTUP,L"Button",L"开机自启动，恢复上次壁纸",BS_AUTOCHECKBOX,691,521,290,26);
-    button(IDCANCEL,L"关闭窗口",690,599,106,40);
-    button(IDOK,L"应用壁纸",808,599,176,40);
+    control(IDC_SEARCH,L"Edit",L"",ES_AUTOHSCROLL,searchX+34,20,searchW-42,22);
+    control(IDC_SORT,L"ComboBox",L"",CBS_DROPDOWNLIST|WS_VSCROLL,sortX,12,sortW,170);
+    control(IDC_MONITOR,L"ComboBox",L"",CBS_DROPDOWNLIST|WS_VSCROLL,monitorX,12,monitorW,225);
+    if(rebuild || (searchW<164)!=(lastSearchW<164))
+        Send(IDC_SEARCH,EM_SETCUEBANNER,TRUE,LPARAM(searchW<164?L"搜索壁纸":L"搜索名称或类型"));
+    if(rebuild) for(int id:{IDC_SORT,IDC_MONITOR}) {
+        Send(id,CB_SETDROPPEDWIDTH,Scale(id==IDC_MONITOR?240:150));
+    }
+    const wchar_t* add=compact?L"＋ 添加":L"＋ 添加壁纸";
+    button(IDC_BROWSE,add,addX,12,addW,36);
+    if(GetWindowTextLengthW(Item(IDC_BROWSE))!=int(wcslen(add))) SetWindowTextW(Item(IDC_BROWSE),add);
+    for(int i=0;i<pageSize;++i)
+        button(IDC_CARD+i,L"",gridLeft+(i%columns)*strideX,gridTop+(i/columns)*strideY,cardW,cardH);
+    for(int i=pageSize;i<visibleSlots;++i) {
+        ShowWindow(Item(IDC_CARD+i),SW_HIDE);
+        thumbs[i].Reset();
+    }
+    visibleSlots=pageSize;
+    int removeX=std::min(133,split-392);
+    button(IDC_REMOVE,L"移出库",removeX,gridBottom+14,82,32);
+    button(IDC_UNDO,L"撤销",removeX+90,gridBottom+14,64,32);
+    button(IDC_PREV,L"上一页",split-224,gridBottom+14,68,32);
+    button(IDC_NEXT,L"下一页",split-91,gridBottom+14,68,32);
+    Detail d;
+    button(IDC_TUNE,L"调整参数",d.x+d.w-94,d.info,94,32);
+    button(IDOK,L"应用壁纸",d.x,d.bottom,d.w,40);
+
+    SettingsLayout p;
+    int x=p.x,y=p.y,w=p.inner;
+    button(IDC_RESTORE,L"恢复内置",y+w-104,p.restore-16,104,32);
+    button(IDC_DEFAULTS,L"恢复默认",y+w-104,p.top+10,104,32);
+    button(IDC_SHUFFLE,L"换一张",x,p.top+65,(w-10)/2,32);
+    button(IDC_PREVIOUS,L"恢复上一张",x+(w-10)/2+10,p.top+65,(w-10)/2,32);
+    button(IDC_RESET_SIZE,L"默认大小",x+w-164,p.row(3)-16,96,32);
+    for(int i=0;i<3;++i) {
+        int left=y+i*p.col;
+        control(IDC_FPS+i,L"Edit",L"",ES_NUMBER|ES_AUTOHSCROLL,left,p.fields,p.col-38,34,WS_EX_CLIENTEDGE);
+        control(IDC_FPS_SPIN+i,UPDOWN_CLASSW,L"",UDS_SETBUDDYINT|UDS_ARROWKEYS,left+p.col-39,p.fields,27,34);
+        if(!ready) {
+            Send(IDC_FPS_SPIN+i,UDM_SETBUDDY,WPARAM(Item(IDC_FPS+i)));
+            Send(IDC_FPS_SPIN+i,UDM_SETRANGE32,i==1?25:1,i==0?240:i==1?100:120);
+            Send(IDC_FPS+i,EM_SETLIMITTEXT,3);
+        }
+        if(rebuild) Send(IDC_FPS+i,EM_SETMARGINS,EC_LEFTMARGIN,Scale(6));
+    }
+    const wchar_t* checks[]={L"开机自启动",L"多屏同步暂停",L"随系统声音律动",L"每日随机",L"使用电池时暂停",L"记住窗口大小"};
+    int sy[]={p.row(2),p.row(1),p.sound,p.top+25,p.row(0),p.row(3)};
+    for(int i=0;i<switchCount;++i) {
+        control(switchIds[i],L"Button",checks[i],BS_AUTOCHECKBOX,(i==2?y:x)+w-56,sy[i]-17,56,34);
+        if(!ready) SetWindowSubclass(Item(switchIds[i]),SwitchProc,i,0);
+    }
+    button(IDC_REVERT_START,L"撤销",x+w-140,p.row(2)-17,72,34);
+    button(IDC_BACK,L"返回",p.right+p.w-266,p.bar,88,40);
+    button(IDC_APPLY_OPTIONS,L"应用壁纸",p.right+p.w-166,p.bar,166,40);
+    if(moves) EndDeferWindowPos(moves);
+    if(rebuild) for(int id:{IDC_SORT,IDC_MONITOR})
+        Send(id,CB_SETITEMHEIGHT,WPARAM(-1),Scale(36)-6);
+    if(!ready) {
+        for(int id:navIds) ShowWindow(Item(id),SW_SHOWNA);
+        ShowWindow(Item(IDC_MONITOR),SW_SHOWNA);
+        ShowWindow(Item(IDC_BROWSE),SW_SHOWNA);
+        TabControls();
+    } else if(oldSize!=pageSize || oldPage!=page || rebuild) {
+        RefreshGrid();
+        if(tab==Local && selected>=0 && focus>=IDC_CARD && focus<IDC_CARD+maxCards)
+            SetFocus(Item(IDC_CARD+Pos(selected)%pageSize));
+    }
+    if(tab==Online) {
+        if(viewingSpace) LayoutSpace(WebBounds()); else LayoutOnline(WebBounds());
+    }
     for(auto font:old) if(font) DeleteObject(font);
-    InvalidateRect(dialog,nullptr,FALSE);
+    RedrawWindow(dialog,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+    arranging=false;
+}
+void Layout(UINT requested,const RECT* suggested=nullptr) {
+    arranging=true;
+    StopCardMotion();
+    MONITORINFO mi{sizeof(MONITORINFO),{},{},0};
+    HMONITOR monitor=suggested?MonitorFromRect(suggested,MONITOR_DEFAULTTONEAREST):
+                              MonitorFromWindow(dialog,MONITOR_DEFAULTTONEAREST);
+    GetMonitorInfoW(monitor,&mi);
+    RECT area=mi.rcWork;
+    LONG aw=area.right-area.left,ah=area.bottom-area.top;
+    dpi=int(requested);
+    SIZE minimum;
+    do {
+        minimum=OuterSize(minWidth,minHeight,requested);
+        if((minimum.cx<=aw && minimum.cy<=ah) || dpi<=60) break;
+        --dpi;
+    } while(true);
+    SIZE sz=OuterSize(normalBounds.width,normalBounds.height,requested);
+    if(suggested) sz={suggested->right-suggested->left,suggested->bottom-suggested->top};
+    LONG width=std::min(aw,std::max(minimum.cx,sz.cx)),height=std::min(ah,std::max(minimum.cy,sz.cy));
+    LONG x=suggested?suggested->left:area.left+(aw-width)/2;
+    LONG y=suggested?suggested->top:area.top+(ah-height)/2;
+    if(!IsZoomed(dialog))
+        SetWindowPos(dialog,nullptr,std::clamp(x,area.left,area.right-width),std::clamp(y,area.top,area.bottom-height),
+                     width,height,SWP_NOZORDER|SWP_NOACTIVATE);
+    arranging=false;
+    Arrange(true);
 }
 INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
     switch(msg) {
     case WM_INITDIALOG:
         dialog=w;
-        selected=hot=drag=target=-1;
+        ready=arranging=false;
+        visibleSlots=filtered=page=downloaded=0;
+        ReadSize();
+        tab=backTab=Local;
+        viewingSpace=undoStartup=false;
+        marker.Set(float(navLeft[0]+navWidth[0]/2),false);
+        selected=hot=-1;
+        drag={};
         loading=true;
         notice[0]=current[0]=0;
         SendMessageW(w,WM_SETICON,ICON_BIG,LPARAM(AppIcon()));
         SendMessageW(w,WM_SETICON,ICON_SMALL,LPARAM(AppIcon()));
         SetDialogDpiChangeBehavior(w,DDC_DISABLE_ALL,DDC_DISABLE_ALL);
         Layout(GetDpiForWindow(w));
-        Send(IDC_SEARCH,EM_SETCUEBANNER,TRUE,LPARAM(L"搜索名称或类型"));
+        ready=true;
+        CheckDlgButton(w,IDC_REMEMBER,rememberSize?BST_CHECKED:BST_UNCHECKED);
+        CheckDlgButton(w,IDC_BATTERY,PauseOnBattery()?BST_CHECKED:BST_UNCHECKED);
+        CheckDlgButton(w,IDC_DAILY,DailyEnabled()?BST_CHECKED:BST_UNCHECKED);
         Send(IDC_SEARCH,EM_SETLIMITTEXT,127);
-        Send(IDC_SEARCH,EM_SETMARGINS,EC_LEFTMARGIN,Scale(7));
+        Send(IDC_SEARCH,EM_SETMARGINS,EC_LEFTMARGIN,Scale(2));
         Send(IDC_SORT,CB_ADDSTRING,0,LPARAM(L"自定义顺序"));
         Send(IDC_SORT,CB_ADDSTRING,0,LPARAM(L"按名称排序"));
         Send(IDC_SORT,CB_ADDSTRING,0,LPARAM(L"按类型排序"));
@@ -651,12 +1286,31 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         if(readOnly) Notify(L"无法读取原壁纸库，已进入临时模式，未覆盖原数据。");
         SetFocus(Item(selected<0?IDC_BROWSE:IDC_CARD+Pos(selected)%pageSize));
         return FALSE;
-    case WM_DROPFILES:Drop(HDROP(a));return TRUE;
+    case WM_DROPFILES:FinishDrag();Drop(HDROP(a));return TRUE;
+    case WM_GETMINMAXINFO:
+        if(dialog==w && ready) {
+            auto limits=reinterpret_cast<MINMAXINFO*>(b);
+            auto size=OuterSize(minWidth,minHeight,GetDpiForWindow(w));
+            limits->ptMinTrackSize={size.cx,size.cy};
+            return TRUE;
+        }
+        break;
     case WM_DPICHANGED:
-        Layout(HIWORD(a),reinterpret_cast<RECT*>(b));return TRUE;
+        if(!ready || arranging) break;
+        FinishDrag();Layout(HIWORD(a),reinterpret_cast<RECT*>(b));return TRUE;
     case WM_DISPLAYCHANGE:
-        ListDisplays();LoadDisplay();return TRUE;
+        FinishDrag();ListDisplays();LoadDisplay();return TRUE;
+    case WM_SIZE:
+        if(ready && a!=SIZE_MINIMIZED) Arrange();
+        break;
+    case WM_MOVE:
+        if(ready && !arranging && tab==Online) {
+            if(viewingSpace) LayoutSpace(WebBounds());
+            else LayoutOnline(WebBounds());
+        }
+        break;
     case syncMessage:
+        FinishDrag();
         CheckDlgButton(w,IDC_STARTUP,StartsAtLogin()?BST_CHECKED:BST_UNCHECKED);
         LoadDisplay();return TRUE;
     case WM_ERASEBKGND:return TRUE;
@@ -665,12 +1319,24 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
     case WM_PAINT:{
         PAINTSTRUCT ps;
         auto dc=BeginPaint(w,&ps);
-        Paint(dc);
+        RECT clip=ps.rcPaint;
+        auto mem=CreateCompatibleDC(dc);
+        int width=clip.right-clip.left,height=clip.bottom-clip.top;
+        auto image=CreateCompatibleBitmap(dc,width,height);
+        if(mem && image && width && height) {
+            auto old=SelectObject(mem,image);
+            SetViewportOrgEx(mem,-clip.left,-clip.top,nullptr);
+            Paint(mem);
+            BitBlt(dc,clip.left,clip.top,width,height,mem,clip.left,clip.top,SRCCOPY);
+            SelectObject(mem,old);
+        } else Paint(dc);
+        if(image) DeleteObject(image);
+        if(mem) DeleteDC(mem);
         EndPaint(w,&ps);
         return TRUE;
     }
     case WM_DRAWITEM:
-        if(lib && reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlType==ODT_BUTTON) {
+        if(lib && (a==IDC_DRAG || reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlType==ODT_BUTTON)) {
             BufferedButton(*reinterpret_cast<DRAWITEMSTRUCT*>(b));
             return TRUE;
         }
@@ -679,38 +1345,134 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
     case WM_CTLCOLORSTATIC:
         SetBkMode(HDC(a),TRANSPARENT);
         return INT_PTR(GetSysColorBrush(COLOR_WINDOW));
-    case WM_MOUSEWHEEL:
-        Page(GET_WHEEL_DELTA_WPARAM(a)>0?-1:1);
+    case WM_ACTIVATE:
+        if(LOWORD(a)==WA_INACTIVE) FinishDrag();
+        break;
+    case WM_CAPTURECHANGED:
+    case WM_CANCELMODE:
+    case WM_RBUTTONDOWN:
+        FinishDrag();
+        break;
+    case WM_DESTROY:
+        if(ready) StoreSize();
+        ready=false;
+        FinishDrag();
+        StopCardMotion();
+        KillTimer(w,chromeTimer);
+        CloseSpace();
+        CloseOnline();
+        break;
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONUP:
+        if(!drag.ghost) break;
+        if(msg==WM_LBUTTONUP || (a&MK_LBUTTON))
+            PositionDrag({GET_X_LPARAM(b),GET_Y_LPARAM(b)});
+        if(msg==WM_LBUTTONUP || !(a&MK_LBUTTON)) FinishDrag(msg==WM_LBUTTONUP);
         return TRUE;
+    case WM_TIMER:
+        if(a==chromeTimer) {StepChrome();return TRUE;}
+        if(a!=turnTimer || !drag.ghost || !drag.edge) break;
+        PositionDrag(drag.pointer,drag.edge);
+        return TRUE;
+    case WM_MOUSEWHEEL: {
+        if(tab!=Local) break;
+        int delta=GET_WHEEL_DELTA_WPARAM(a)>0?-1:1;
+        if(drag.ghost) PositionDrag(drag.pointer,delta);
+        else Page(delta);
+        return TRUE;
+    }
     case WM_COMMAND: {
         int id=LOWORD(a),event=HIWORD(a);
-        if(id==IDC_SEARCH && event==EN_CHANGE && !loading) Rebuild(selected);
+        if(drag.ghost && (event==BN_CLICKED || event==EN_CHANGE || event==CBN_SELCHANGE)) {
+            FinishDrag();
+            if(id==IDCANCEL) return TRUE;
+        }
+        if(id==IDC_SEARCH && (event==EN_SETFOCUS || event==EN_KILLFOCUS)) {
+            auto search=Box(searchX-1,11,searchW+2,38);
+            InvalidateRect(w,&search,FALSE);
+        }
+        else if(id==IDC_SEARCH && event==EN_CHANGE && !loading) Rebuild(selected);
         else if(id==IDC_MONITOR && event==CBN_SELCHANGE) LoadDisplay();
         else if(id==IDC_SORT && event==CBN_SELCHANGE) {
             lib->sort=int(Send(IDC_SORT,CB_GETCURSEL));Rebuild(selected);Save();
-        } else if(id>=IDC_CARD && id<IDC_CARD+pageSize && (event==BN_CLICKED || event==BN_DBLCLK)) {
+        } else if(tab==Local && id>=IDC_CARD && id<IDC_CARD+pageSize && (event==BN_CLICKED || event==BN_DBLCLK)) {
             Select(At(id-IDC_CARD));if(event==BN_DBLCLK) Apply();
         } else if(event!=BN_CLICKED) return FALSE;
-        else if(id==IDOK) Apply();
-        else if(id==IDCANCEL) CloseSettings();
+        else if(id==IDOK) {if(tab==Local) ToggleWallpaper();}
+        else if(id==IDCANCEL || id==IDC_BACK) {
+            if(tab==Preferences) SwitchTab(backTab);
+            else if(viewingSpace) LeaveSpace();
+            else if(tab==Online) SwitchTab(Local);
+            else CloseSettings();
+        }
         else if(id==IDC_BROWSE) Browse();
+        else if(id==IDC_LOCAL) SwitchTab(Local);
+        else if(id==IDC_ONLINE) { if(viewingSpace) LeaveSpace(); else SwitchTab(Online); }
+        else if(id==IDC_PREFERENCES || id==IDC_TUNE) SwitchTab(Preferences);
+        else if(id==IDC_APPLY_OPTIONS && tab==Preferences) {
+            if(Apply()) SwitchTab(Local);
+        }
         else if(id==IDC_PREV || id==IDC_NEXT) Page(id==IDC_PREV?-1:1);
-        else if(id==IDC_UP || id==IDC_DOWN) Move(selected,selected+(id==IDC_UP?-1:1));
         else if(id==IDC_REMOVE) Remove();
         else if(id==IDC_UNDO) Undo();
-        else if(id==IDC_RESTORE) {
+        else if(tab!=Preferences) return FALSE;
+        else if(id==IDC_DAILY) {
+            bool ok=SetDaily(Checked(id),MonitorChoice());
+            SyncRandom();
+            RefreshSwitches(true);
+            Notify(ok?L"":L"无法保存每日随机设置。");
+        } else if(id==IDC_SHUFFLE || id==IDC_PREVIOUS) {
+            if(id==IDC_SHUFFLE && !downloaded) { SwitchTab(Online); return TRUE; }
+            unsigned target=ShuffleTarget();
+            bool ok=id==IDC_SHUFFLE?ShuffleNow(target):UndoShuffle(target);
+            if(ok && target!=MonitorChoice()) Send(IDC_MONITOR,CB_SETCURSEL,target);
+            if(ok) LoadDisplay();
+            else {
+                SyncRandom();
+                Notify(id==IDC_PREVIOUS?L"上一张壁纸已不可用。":L"没有其他可用的已下载壁纸。");
+            }
+        } else if(id==IDC_BATTERY) {
+            bool ok=SetBatteryPause(Checked(id));
+            CheckDlgButton(w,id,PauseOnBattery()?BST_CHECKED:BST_UNCHECKED);
+            RefreshSwitches(true);
+            Notify(ok?L"":L"无法保存电池设置。");
+        } else if(id==IDC_REMEMBER) {
+            rememberSize=Checked(id);
+            if(!StoreSize()) {
+                rememberSize=!rememberSize;
+                CheckDlgButton(w,id,rememberSize?BST_CHECKED:BST_UNCHECKED);
+                Notify(L"无法保存窗口设置。");
+            } else Notify();
+            RefreshSwitches(true);
+        } else if(id==IDC_RESET_SIZE) {
+            if(IsZoomed(w)) ShowWindow(w,SW_RESTORE);
+            normalBounds={};
+            Layout(GetDpiForWindow(w));
+        } else if(id==IDC_RESTORE) {
             int n=lib->Restore();
             ClearSearch(); Rebuild(selected);
-            Notify(n?L"已补回移除的内置壁纸。":L"所有内置壁纸均已在库中。");
             if(n) Save();
-        } else if(id==IDC_DEFAULTS) SetOptions({},false);
-        else if(id==IDC_STARTUP) {
-            bool enable=IsDlgButtonChecked(w,id)==BST_CHECKED;
-            if(StartAtLogin(enable)) Notify(enable?L"已开启登录后自动恢复动态壁纸。":L"已关闭开机自启动。");
+        } else if(id==IDC_DEFAULTS) {
+            SetOptions({},Checked(IDC_GLOBAL));
+            Notify();
+        } else if(id==IDC_GLOBAL) {
+            SetGlobalPause(Checked(id));
+            RefreshSwitches(true);
+        } else if(id==IDC_AUDIO) {
+            RefreshSwitches(true);
+        } else if(id==IDC_STARTUP || (id==IDC_REVERT_START && undoStartup)) {
+            bool enable=Checked(IDC_STARTUP) != (id==IDC_REVERT_START);
+            if(StartAtLogin(enable)) {
+                undoStartup=id==IDC_STARTUP;
+                ShowWindow(Item(IDC_REVERT_START),undoStartup?SW_SHOWNA:SW_HIDE);
+                if(!undoStartup) SetFocus(Item(IDC_STARTUP));
+                Notify();
+            }
             else {
-                CheckDlgButton(w,id,StartsAtLogin()?BST_CHECKED:BST_UNCHECKED);
                 Notify(L"没有更改启动设置。请检查程序路径和当前用户权限。");
             }
+            CheckDlgButton(w,IDC_STARTUP,StartsAtLogin()?BST_CHECKED:BST_UNCHECKED);
+            RefreshSwitches(true);
         } else return FALSE;
         return TRUE;
     }
@@ -735,16 +1497,75 @@ bool OpenLibrary(HWND owner,const wchar_t* testPath=nullptr) {
 }
 } // namespace
 
+void SyncPlayback() {
+    if(!dialog) return;
+    RECT r=Box(split,totalHeight-115,totalWidth-split,60);
+    InvalidateRect(dialog,&r,FALSE);
+}
+void SwitchTab(int index) {
+    if(!dialog || index<0 || index>2 || int(tab)==index) return;
+    FinishDrag();
+    StopCardMotion();
+    Highlight(-1);
+    if(tab==Online) {
+        if(viewingSpace) CloseSpace();
+        viewingSpace=false;
+        HideOnline();
+    }
+    if(index==Preferences) backTab=tab;
+    tab=static_cast<PageId>(index);
+    marker.Set(float(navLeft[index]+navWidth[index]/2),AnimateUI());
+    if(marker.since && !SetTimer(dialog,chromeTimer,15,nullptr)) marker.Set(marker.to,false);
+    TabControls();
+    RefreshGrid();
+    if(tab==Preferences) {
+        CheckDlgButton(dialog,IDC_STARTUP,StartsAtLogin()?BST_CHECKED:BST_UNCHECKED);
+        SyncRandom();
+        RefreshSwitches();
+        SetFocus(Item(IDC_PREFERENCES));
+    } else if(tab==Local) {
+        SyncPlayback();
+        SetFocus(Item(selected<0?IDC_BROWSE:IDC_CARD+Pos(selected)%pageSize));
+    } else ShowOnline(dialog,WebBounds());
+    Notify();
+}
+void ReturnToLibrary() { SwitchTab(Local); }
+void OpenSpace() {
+    if(!dialog || tab!=Online || viewingSpace) return;
+    HideOnline();
+    viewingSpace=true;
+    ShowSpace(dialog,WebBounds());
+}
+void LeaveSpace(const wchar_t* query) {
+    if(!dialog || tab!=Online || !viewingSpace) return;
+    wchar_t title[128]{};
+    if(query) StringCchCopyNW(title,128,query,127);
+    viewingSpace=false;
+    CloseSpace();
+    ShowOnline(dialog,WebBounds());
+    if(*title) SearchOnline(title);
+}
+bool ImportOnline(const wchar_t* file) {
+    if(!dialog || !file || !*file) return false;
+    FinishDrag();
+    Import imp;
+    imp.Add(file);
+    return imp.Finish(true);
+}
 void ShowSettings(HWND owner) {
     if(!dialog && !OpenLibrary(owner)) {
         MessageBoxW(owner,L"无法打开壁纸库。",L"WispWall",MB_ICONERROR);
         SettingsClosed();return;
     }
-    ShowWindow(dialog,IsIconic(dialog)?SW_RESTORE:SW_SHOW);
+    ShowWindow(dialog,IsIconic(dialog)?SW_RESTORE:openMaximized?SW_SHOWMAXIMIZED:SW_SHOW);
+    openMaximized=false;
     SetForegroundWindow(dialog);
 }
 bool SettingsOpen(){return dialog!=nullptr;}
-void SyncSettings(){if(dialog) PostMessageW(dialog,syncMessage,0,0);}
+void SyncSettings(){
+    if(dialog && action!=Action::Applying && action!=Action::Cancelling)
+        PostMessageW(dialog,syncMessage,0,0);
+}
 void CloseSettings(){if(dialog) DestroyWindow(dialog);}
 bool FilterSettings(MSG* m) {
     if(!dialog) return false;
@@ -752,15 +1573,22 @@ bool FilterSettings(MSG* m) {
         int id=GetDlgCtrlID(m->hwnd);
         const bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0;
         const auto k=m->wParam;
-        if(ctrl && k=='F') {SetFocus(Item(IDC_SEARCH));Send(IDC_SEARCH,EM_SETSEL,0,-1);return true;}
+        if(drag.ghost) {
+            if(k==VK_ESCAPE) FinishDrag();
+            return true;
+        }
+        if(ctrl && k>='1' && k<='3') {SwitchTab(int(k-'1'));return true;}
+        if(ctrl && k==VK_TAB) {SwitchTab((int(tab)+((GetKeyState(VK_SHIFT)&0x8000)?2:1))%3);return true;}
+        if(ctrl && k=='F' && tab==Local) {SetFocus(Item(IDC_SEARCH));Send(IDC_SEARCH,EM_SETSEL,0,-1);return true;}
         if(ctrl && k=='O') {Browse();return true;}
+        if(tab!=Local) return IsDialogMessageW(dialog,m)!=FALSE;
         if(k==VK_ESCAPE && GetWindowTextLengthW(Item(IDC_SEARCH))) {ClearSearch();Rebuild(selected);return true;}
         if(id!=IDC_SEARCH && (id<IDC_FPS || id>IDC_INPUT) && ctrl && k=='Z') {Undo();return true;}
         if(id>=IDC_CARD && id<IDC_CARD+pageSize) {
             int index=At(id-IDC_CARD);
             if(k==VK_DELETE) {Select(index);Remove();return true;}
             if(k==VK_RETURN) {Select(index);Apply();return true;}
-            int delta=k==VK_LEFT?-1:k==VK_RIGHT?1:k==VK_DOWN?3:k==VK_UP?-3:0;
+            int delta=k==VK_LEFT?-1:k==VK_RIGHT?1:k==VK_DOWN?columns:k==VK_UP?-columns:0;
             if(delta) {
                 int p=Pos(index)+delta;
                 if(ctrl) Move(index,index+delta);
@@ -770,6 +1598,7 @@ bool FilterSettings(MSG* m) {
             }
         }
     }
+    if(tab==Online && OnlineWindow() && IsChild(OnlineWindow(),m->hwnd)) return false;
     return IsDialogMessageW(dialog,m)!=FALSE;
 }
 HICON AppIcon() {

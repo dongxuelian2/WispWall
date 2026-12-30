@@ -1,4 +1,5 @@
 #include "renderer.h"
+#include "frame_timer.h"
 #include <cwchar>
 #include <new>
 #include <cmath>
@@ -156,17 +157,20 @@ constexpr struct Grid {
 static_assert(ARRAYSIZE(elements)==118 && grid.valid);
 
 constexpr struct { const wchar_t* name; COLORREF ink; } palette[] = {
-    {L"碱金属", RGB(255,140,125)},     {L"碱土金属", RGB(255,194,105)},
-    {L"过渡区金属", RGB(112,186,255)}, {L"其他金属", RGB(169,161,250)},
-    {L"类金属", RGB(88,216,218)},     {L"其他非金属", RGB(98,231,177)},
-    {L"卤族", RGB(205,230,119)},       {L"稀有气体", RGB(244,155,228)},
-    {L"镧系", RGB(230,162,124)},       {L"锕系", RGB(198,150,255)}
+    {L"碱金属", RGB(255,197,81)},      {L"碱土金属", RGB(218,240,79)},
+    {L"过渡区金属", RGB(255,117,92)},  {L"其他金属", RGB(74,220,255)},
+    {L"类金属", RGB(67,246,196)},      {L"其他非金属", RGB(113,239,112)},
+    {L"卤族", RGB(161,250,226)},       {L"稀有气体", RGB(109,153,255)},
+    {L"镧系", RGB(255,104,174)},       {L"锕系", RGB(195,131,255)}
 };
-constexpr COLORREF bg = RGB(10,16,26), soft = RGB(141,161,187), white = RGB(233,241,250);
+constexpr int families = ARRAYSIZE(palette);
+constexpr int legend[] = {Alkali,Alkaline,Lanthanoid,Actinoid,Transition,
+                          OtherMetal,Metalloid,OtherNonmetal,Halogen,Noble};
+constexpr COLORREF bg = RGB(11,14,20), white = RGB(230,243,255);
 
 COLORREF Mix(COLORREF ink, int amount) {
-    return RGB(10+(GetRValue(ink)-10)*amount/100,16+(GetGValue(ink)-16)*amount/100,
-               26+(GetBValue(ink)-26)*amount/100);
+    return RGB(11+(GetRValue(ink)-11)*amount/100,14+(GetGValue(ink)-14)*amount/100,
+               20+(GetBValue(ink)-20)*amount/100);
 }
 
 // GDI's GetGlyphIndicesW treats a surrogate pair as two code units. Inspect
@@ -196,68 +200,228 @@ bool SupplementaryGlyph(HDC dc, const wchar_t* s) {
     return false;
 }
 
-class Elements final : public Renderer {
-    enum Typeface { Number, Han, RareHan, Symbol, Label, Title, Latin, Big, Name, RareName, Value, FontCount };
-    HFONT font[FontCount]{};
-    HWND window = nullptr;
-    int ox = 0, oy = 0;
-    float step = 0;
-    bool playing = false, pinned = false;
-    int selection = 6, down = 0;
-    Statistics stats;
-    ULONGLONG started = 0;
+// One byte of intensity per pixel, shaded with the element family's palette
+// during the blit. Filtering the table never requires re-rasterizing its text.
+struct Tint {
+    BITMAPINFOHEADER header{};
+    RGBQUAD table[256]{};
+    void Set(COLORREF ink, int strength) {
+        for (int i=0; i<256; ++i) {
+            auto c = Mix(ink, i*strength/255);
+            table[i] = {GetBValue(c),GetGValue(c),GetRValue(c),0};
+        }
+    }
+    void Draw(HDC dc, RECT r, BYTE* data, int side) {
+        header.biSize = sizeof(header);
+        header.biPlanes = 1;
+        header.biBitCount = 8;
+        header.biWidth = side;
+        header.biHeight = -side;
+        StretchDIBits(dc,r.left,r.top,r.right-r.left,r.bottom-r.top,0,0,side,side,
+                      data,reinterpret_cast<BITMAPINFO*>(this),DIB_RGB_COLORS,SRCCOPY);
+    }
+};
 
-    int Px(float n) const { return int(n*step + (n>=0 ? .5f : -.5f)); }
-    RECT Box(float x, float y, float width, float height) const {
-        return {ox+Px(x),oy+Px(y),ox+Px(x+width),oy+Px(y+height)};
+// Work only on a single square. Two separable box filters give bright lettering
+// and soft halos without allocating or processing a screen-sized blur texture.
+struct Glow {
+    HDC dc = CreateCompatibleDC(nullptr);
+    HBITMAP image = nullptr;
+    DWORD* pixels = nullptr;
+    BYTE* scratch = nullptr;
+    int n;
+    explicit Glow(int side) : n(side) {
+        BITMAPINFO b{};
+        b.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        b.bmiHeader.biWidth = n;
+        b.bmiHeader.biHeight = -n;
+        b.bmiHeader.biPlanes = 1;
+        b.bmiHeader.biBitCount = 32;
+        if (!dc) return;
+        image = CreateDIBSection(dc,&b,DIB_RGB_COLORS,reinterpret_cast<void**>(&pixels),nullptr,0);
+        if (!image || !SelectObject(dc,image)) return;
+        SetBkMode(dc,TRANSPARENT);
+        scratch = new(std::nothrow) BYTE[n*n];
+    }
+    ~Glow() {
+        if (dc) DeleteDC(dc);
+        if (image) DeleteObject(image);
+        delete[] scratch;
+    }
+    void Blur(const BYTE* source, BYTE* dest, int radius) const {
+        int div = 2*radius+1;
+        for (int y=0; y<n; ++y) {
+            int sum = 0;
+            const BYTE* row = source+y*n;
+            for (int x=-radius; x<n; ++x) {
+                if (x+radius<n) sum += row[x+radius];
+                if (x>radius) sum -= row[x-radius-1];
+                if (x>=0) dest[x*n+y] = BYTE(sum/div); // transpose for next pass
+            }
+        }
+    }
+    void Bake(BYTE* out) const {
+        GdiFlush();
+        for (int i=0; i<n*n; ++i) out[i] = BYTE(pixels[i]);
+        int radius = (n+16)/32;
+        for (int pass=0; pass<2; ++pass) {
+            Blur(out,scratch,radius);
+            Blur(scratch,out,radius);
+        }
+        for (int i=0; i<n*n; ++i) {
+            int value = BYTE(pixels[i]) + out[i]*3/5;
+            out[i] = BYTE(value<255 ? value : 255);
+        }
+    }
+};
+
+struct Layout {
+    RECT work{};
+    int ox = 0, oy = 0, step = 0;
+    int Px(float v) const { return int(v*step+(v>=0 ? .5f : -.5f)); }
+    RECT Box(float x, float y, float w, float h) const {
+        return {ox+Px(x),oy+Px(y),ox+Px(x+w),oy+Px(y+h)};
+    }
+    void Reset(HWND window) {
+        if (!GetClientRect(window,&work) || IsRectEmpty(&work)) return;
+        MONITORINFO mi{};
+        mi.cbSize = sizeof(mi);
+        if (GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&mi) &&
+            work.right == mi.rcMonitor.right-mi.rcMonitor.left &&
+            work.bottom == mi.rcMonitor.bottom-mi.rcMonitor.top) {
+            work = mi.rcWork;
+            OffsetRect(&work,-mi.rcMonitor.left,-mi.rcMonitor.top);
+        } else work.bottom -= work.bottom/20;
+        int w = work.right-work.left, h = work.bottom-work.top;
+        step = int(std::fmin(w/19.5f,h/10.15f));
+        ox = work.left+(w-Px(18))/2+Px(.38f);
+        oy = work.top+(h-Px(9.55f))/2;
     }
     RECT Tile(int col, int row) const {
-        return Box(col-1+.033f,row-1+(row>7 ? .39f : .033f),.934f,.934f);
+        return Box(col-1.f,row-1.f+(row>7 ? .55f : 0.f),1,1);
     }
     RECT Tile(int z) const { return Tile(elements[z-1].col,elements[z-1].row); }
-    RECT Panel() const { return Box(2.47f,.23f,9.06f,2.54f); }
+    RECT FamilyLabel(int index) const { return Box(1.25f+1.55f*index,.21f,1.55f,.58f); }
+    RECT Panel() const { return Box(2.05f,1,9.90f,1.99f); }
+    // Positive = atomic number, negative = family index encoded as -1 .. -10.
     int Hit(POINT p) const {
-        float x = (p.x-ox)/step, y = (p.y-oy)/step;
-        if (y >= 7) y -= .357f;
-        if (x < 0 || x >= 18 || y < 0 || y >= 9) return 0;
+        if (step<=0) return 0;
+        for (int i=0; i<families; ++i) {
+            RECT r = FamilyLabel(i);
+            if (PtInRect(&r,p)) return -1-legend[i];
+        }
+        float x = float(p.x-ox)/step, y = float(p.y-oy)/step;
+        if (y>=7) y -= .55f;
+        if (x<0 || x>=18 || y<0 || y>=9) return 0;
         int z = grid.at[int(y)][int(x)];
         if (!z) return 0;
         RECT r = Tile(z);
+        InflateRect(&r,-Px(.035f),-Px(.035f));
         return PtInRect(&r,p) ? z : 0;
     }
-    void Change(int z, bool lock) {
-        if (z == selection && pinned == lock) return;
-        RECT old = Tile(selection), current = Tile(z), info = Panel();
-        selection = z;
-        pinned = lock;
-        InvalidateRect(window,&old,FALSE);
-        InvalidateRect(window,&current,FALSE);
-        InvalidateRect(window,&info,FALSE);
+};
+
+// Each card has its own clock. Redirecting a transition samples its current
+// pose, not its previous destination, so reversing halfway never jumps.
+struct Pose {
+    float lift = 0, zoom = 0;
+};
+struct Card {
+    int z = 0;
+    BYTE *hover = nullptr, *model = nullptr;
+    Pose from{}, to{};
+    double start = 0, orbit = 0, duration = 0;
+    static float Ease(double t) {
+        if (t>=1) return 1;
+        if (t<=0) return 0;
+        return float(t*t*(3-2*t));
     }
+    Pose At(double now) const {
+        if (!duration) return to;
+        float a = Ease((now-start)/duration);
+        return {from.lift+(to.lift-from.lift)*a,from.zoom+(to.zoom-from.zoom)*a};
+    }
+    void Aim(Pose target, double now, bool animate) {
+        from = At(now);
+        to = target;
+        start = now;
+        bool large = to.zoom!=from.zoom;
+        if (to.zoom && !from.zoom) orbit = now;
+        if (!to.zoom && !from.zoom) orbit = 0;
+        double distance = std::fmax(std::fabs(to.zoom-from.zoom),std::fabs(to.lift-from.lift));
+        duration = animate ? (large ? (to.zoom ? 370 : 295) : (to.lift ? 176 : 145))*std::sqrt(distance) : 0;
+    }
+    void Clear() {
+        delete[] hover;
+        delete[] model;
+        *this = {};
+    }
+};
+constexpr UINT_PTR animationTimer = 1; // FrameTimer posts WM_TIMER with this ID.
+bool MotionEnabled() {
+    BOOL enabled = TRUE;
+    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION,0,&enabled,0);
+    return enabled!=FALSE;
+}
+
+class Elements final : public Renderer, private Layout {
+    enum Typeface { Number, Han, RareHan, Symbol, Weight, Label, Title, Latin, Big,
+                    Name, RareName, Value, FontCount };
+    HFONT font[FontCount]{};
+    HWND window = nullptr;
+    BYTE *tiles = nullptr;
+    HDC dragDC = nullptr;
+    HBITMAP dragImage = nullptr;
+    Tint full[families], shades[families];
+    int size = 0, hoverSize = 0, zoomSize = 0, iconSize = 0;
+    bool playing = false, pressed = false, dragging = false, animating = false;
+    bool pinned = false;
+    int selection = 0, filter = -1, preview = -1, down = 0;
+    POINT origin{}, anchor{};
+    Statistics stats;
+    ULONGLONG started = 0;
+    FrameTimer timer;
+    double interval = 1./60;
+    Card cards[3]{}; // current card plus up to two receding neighbors
+    int light[families]{}, source[families]{}, target[families]{};
+    bool fading = false;
+    double fadeStart = 0;
+
+    static double Counter() {
+        LARGE_INTEGER count{}, frequency{};
+        QueryPerformanceCounter(&count);
+        QueryPerformanceFrequency(&frequency);
+        return 1000.*count.QuadPart/frequency.QuadPart;
+    }
+    double (*const Now)();
+    bool (*const allowMotion)();
     void ClearFonts() {
         for (auto& f : font) {
             if (f) DeleteObject(f);
             f = nullptr;
         }
     }
-    void Fonts() {
-        ClearFonts();
-        auto make = [&](int index, float size, const wchar_t* face, int weight = FW_NORMAL) {
-            font[index] = CreateFontW(-Px(size),0,0,0,weight,FALSE,FALSE,FALSE,
-                DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,
+    void Fonts(int side, float zoom = 0) {
+        auto make = [&](int index, int height, const wchar_t* face, int weight = FW_NORMAL) {
+            if (font[index]) DeleteObject(font[index]);
+            font[index] = CreateFontW(-height,0,0,0,weight,FALSE,FALSE,FALSE,
+                DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,
                 DEFAULT_PITCH,face);
         };
-        make(Number,.174f,L"Segoe UI",FW_SEMIBOLD);
-        make(Han,.215f,L"Microsoft YaHei UI");
-        make(RareHan,.225f,L"SimSun-ExtB");
-        make(Symbol,.405f,L"Segoe UI",FW_SEMIBOLD);
-        make(Label,.185f,L"Microsoft YaHei UI");
-        make(Title,.405f,L"Microsoft YaHei UI",FW_BOLD);
-        make(Latin,.155f,L"Segoe UI",FW_SEMIBOLD);
-        make(Big,1.08f,L"Segoe UI",FW_SEMIBOLD);
-        make(Name,.425f,L"Microsoft YaHei UI",FW_SEMIBOLD);
-        make(RareName,.445f,L"SimSun-ExtB");
-        make(Value,.31f,L"Segoe UI",FW_SEMIBOLD);
+        float scale = side*(1.f-.295f*zoom);
+        make(Number,int(scale*.157f+.5f),L"Segoe UI",FW_SEMIBOLD);
+        make(Han,int(scale*.184f+.5f),L"Microsoft YaHei UI");
+        make(RareHan,int(scale*.192f+.5f),L"SimSun-ExtB");
+        make(Symbol,int(scale*.38f+.5f),L"Segoe UI",FW_SEMIBOLD);
+        make(Weight,int(scale*.148f+.5f),L"Segoe UI",FW_SEMIBOLD);
+        if (font[Label]) return;
+        make(Label,Px(.19f),L"Microsoft YaHei UI",FW_SEMIBOLD);
+        make(Title,Px(.42f),L"Microsoft YaHei UI",FW_BOLD);
+        make(Latin,Px(.167f),L"Segoe UI",FW_SEMIBOLD);
+        make(Big,Px(.72f),L"Segoe UI",FW_SEMIBOLD);
+        make(Name,Px(.40f),L"Microsoft YaHei UI",FW_SEMIBOLD);
+        make(RareName,Px(.44f),L"SimSun-ExtB");
+        make(Value,Px(.256f),L"Segoe UI",FW_SEMIBOLD);
     }
     void Text(HDC dc, int face, COLORREF ink, RECT rect, const wchar_t* text,
               UINT align = DT_CENTER) const {
@@ -284,124 +448,426 @@ class Elements final : public Renderer {
                 supported = SupplementaryGlyph(dc,name);
             }
             if (!supported) {
-                Text(dc,large ? Han : Label,ink,rect,parts[z-104],DT_RIGHT);
+                Text(dc,large ? Label : Han,ink,rect,parts[z-104],DT_RIGHT);
                 return;
             }
         }
         Text(dc,face,ink,rect,name,DT_RIGHT);
     }
-    static void Shape(HDC dc, RECT r, COLORREF fill, COLORREF line, int corner) {
-        SetDCBrushColor(dc,fill);
-        SetDCPenColor(dc,line);
-        RoundRect(dc,r.left,r.top,r.right,r.bottom,corner,corner);
-    }
-    void Dot(HDC dc, float x, float y, float radius, COLORREF color) const {
-        RECT r = Box(x-radius,y-radius,2*radius,2*radius);
+    static COLORREF Gray(int i) { return RGB(i,i,i); }
+    static void Fill(HDC dc, RECT r, COLORREF color) {
         SetDCBrushColor(dc,color);
-        SetDCPenColor(dc,color);
-        Ellipse(dc,r.left,r.top,r.right,r.bottom);
+        FillRect(dc,&r,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
     }
-
-    void Header(HDC dc) const {
-        COLORREF mint = palette[OtherNonmetal].ink;
-        // Three crossing orbits at the upper left.
-        constexpr float pi = 3.14159265f;
-        SetDCPenColor(dc,mint);
+    // A stylized orbital emblem, not a representation of electron populations.
+    static POINT Orbit(RECT r, int ring, float angle) {
+        float u = std::cos(angle), v = std::sin(angle) * .68f;
+        float a = 1.04719755f * ring + .25f;
+        float radius = (r.right-r.left)*.396f;
+        return {(r.left+r.right)/2 + LONG(radius*(u*std::cos(a)-v*std::sin(a))),
+                (r.top+r.bottom)/2 + LONG(radius*(v*std::cos(a)+u*std::sin(a)))};
+    }
+    static void Orbits(Glow& g, RECT r, float strength=1) {
+        // Evaluate the distance to each ellipse once at native resolution.
+        // This keeps even a 1px orbit smooth, including in the enlarged tile.
+        GdiFlush();
+        float radius = (r.right-r.left)*.396f;
+        if (radius<=0) return;
+        float width = .65f+radius*.004f;
         for (int i=0; i<3; ++i) {
-            float a = i*pi/3;
-            for (int k=0; k<=64; ++k) {
-                float u = .39f*std::cos(k*pi/32), v = .133f*std::sin(k*pi/32);
-                int x = ox + Px(.43f+u*std::cos(a)-v*std::sin(a));
-                int y = oy + Px(-1.075f+u*std::sin(a)+v*std::cos(a));
-                if (!k) MoveToEx(dc,x,y,nullptr);
-                else LineTo(dc,x,y);
+            float a = 1.04719755f*i+.25f, c = std::cos(a), s = std::sin(a);
+            for (int y=r.top; y<r.bottom; ++y) {
+                for (int x=r.left; x<r.right; ++x) {
+                    float dx=x+.5f-g.n/2, dy=y+.5f-g.n/2;
+                    float u=dx*c+dy*s, v=(dy*c-dx*s)/.68f;
+                    float d=std::fabs(u*u+v*v-radius*radius)/(2*radius);
+                    if (d>width+1) continue;
+                    DWORD& pixel=g.pixels[y*g.n+x];
+                    DWORD shade=Gray(int(std::fmin(1.f,width+1-d)*144.f*strength));
+                    if (pixel<shade) pixel=shade;
+                }
             }
         }
-        Dot(dc,.43f,-1.075f,.053f,mint);
-        Text(dc,Title,white,Box(1.04f,-1.5f,3.5f,.56f),L"元素周期表",DT_LEFT);
-        Text(dc,Latin,soft,Box(1.07f,-.975f,3.5f,.28f),L"P E R I O D I C   T A B L E",DT_LEFT);
-        for (int i=0; i<10; ++i) {
-            float x = 5.87f + (i%5)*2.55f;
-            float y = i < 5 ? -1.25f : -.89f;
-            Dot(dc,x,y,.056f,palette[i].ink);
-            Text(dc,Label,white,Box(x+.165f,y-.15f,1.65f,.30f),palette[i].name,DT_LEFT);
-        }
-        SetDCPenColor(dc,RGB(40,56,75));
-        MoveToEx(dc,ox,oy+Px(-.55f),nullptr);
-        LineTo(dc,ox+Px(18),oy+Px(-.55f));
-        wchar_t number[8];
-        for (int i=1; i<=18; ++i) {
-            std::swprintf(number,ARRAYSIZE(number),L"%d",i);
-            Text(dc,Number,soft,Box(i-1.f,-.43f,1,.32f),number);
+    }
+    static void Particles(HDC dc, RECT r, COLORREF color, float angle, float strength=1) {
+        for (int i=0; i<3; ++i) {
+            POINT p = Orbit(r,i,angle+(i==1 ? 3.14159265f : 0));
+            for (int k=5; k>0; --k) {
+                int radius = (r.right-r.left)*(k+2)/180+1;
+                auto c = k==1 ? white : Mix(color,160/k);
+                if (strength<1) c=Mix(c,int(strength*100));
+                SetDCBrushColor(dc,c);
+                SetDCPenColor(dc,c);
+                Ellipse(dc,p.x-radius,p.y-radius,p.x+radius+1,p.y+radius+1);
+            }
         }
     }
 
-    void Sides(HDC dc) const {
-        for (int row=1; row<=7; ++row) {
-            wchar_t n[]{wchar_t(L'0'+row),0};
-            Text(dc,Number,soft,Box(-.46f,row-1.f,.33f,1),n);
-        }
-        for (int i=0; i<2; ++i) {
-            auto color = palette[Lanthanoid+i].ink;
-            RECT tag = Tile(3,6+i);
-            Shape(dc,tag,Mix(color,6),Mix(color,29),Px(.15f));
-            Text(dc,Number,color,Box(2,5.12f+i,1,.34f),i ? L"89–103" : L"57–71");
-            Text(dc,Label,color,Box(2,5.48f+i,1,.36f),i ? L"锕系" : L"镧系");
-            Text(dc,Han,color,Box(.04f,7.52f+i,2.65f,.32f),i ? L"锕系元素" : L"镧系元素",DT_RIGHT);
-            Text(dc,Latin,soft,Box(.04f,7.85f+i,2.65f,.32f),i ? L"ACTINOIDS" : L"LANTHANOIDS",DT_RIGHT);
-        }
+    static RECT Model(RECT r) {
+        int pad = (r.right-r.left)*13/100;
+        InflateRect(&r,-pad,-pad);
+        return r;
     }
-
-    void Card(HDC dc, int z) const {
-        auto& e = elements[z-1];
-        RECT r = Tile(z);
-        if (!RectVisible(dc,&r)) return;
-        float x = e.col-1.f, y = e.row-1.f+(e.row>7 ? .357f : 0.f);
-        auto color = palette[e.family].ink;
-        const bool focus = z == selection;
-        Shape(dc,r,focus ? color : Mix(color,12),focus ? color : Mix(color,29),Px(.14f));
+    void Bake(Glow& g, BYTE* dst, int z, int n, float zoom) const {
+        const auto& e = elements[z-1];
+        auto area = [n](float x, float y, float w, float h) {
+            return RECT{LONG(n*x+.5f),LONG(n*y+.5f),LONG(n*(x+w)+.5f),LONG(n*(y+h)+.5f)};
+        };
+        RECT all{0,0,g.n,g.n};
+        Fill(g.dc,all,0);
+        int edge = int(n*.042f+.5f);
+        RECT r{edge,edge,n-edge,n-edge};
+        Fill(g.dc,r,Gray(5));
+        SetDCBrushColor(g.dc,Gray(205));
+        int thickness = int((.017f*n+.58f)*(1-zoom)+(n/180.f+1)*zoom);
+        do {
+            FrameRect(g.dc,&r,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            InflateRect(&r,-1,-1);
+        } while (--thickness>0);
         wchar_t number[8];
         std::swprintf(number,ARRAYSIZE(number),L"%d",z);
-        Text(dc,Number,focus ? bg : Mix(color,82),Box(x+.125f,y+.076f,.395f,.29f),number,DT_LEFT);
-        Chinese(dc,z,false,focus ? bg : white,Box(x+.465f,y+.08f,.413f,.29f));
-        Text(dc,Symbol,focus ? bg : color,Box(x+.04f,y+.298f,.92f,.593f),e.symbol);
+        if (zoom) Orbits(g,Model(all),zoom);
+        Text(g.dc,Number,Gray(213),area(.092f,.068f,.41f,.207f),number,DT_LEFT);
+        Chinese(g.dc,z,false,Gray(226),area(.498f,.068f,.41f,.207f));
+        Text(g.dc,Symbol,Gray(220),area(.055f,.202f+zoom*.012f,.89f,.55f),e.symbol);
+        Text(g.dc,Weight,Gray(214),area(.07f,.713f+zoom*.04f,.86f,.208f),*e.weight ? e.weight : L"—");
+        g.Bake(dst);
     }
 
-    void Details(HDC dc) const {
+    BYTE* Icon() const { return tiles+size_t(size)*size*ARRAYSIZE(elements); }
+    void MakeTiles() {
+        delete[] tiles;
+        size = (step+3)&~3; // 8-bit DIB pitch must be a multiple of four.
+        iconSize = (Px(1.76f)+3)&~3;
+        hoverSize = (Px(1.46f)+3)&~3;
+        zoomSize = (Px(3.85f)+3)&~3;
+        tiles = new(std::nothrow) BYTE[size_t(size)*size*ARRAYSIZE(elements)+iconSize*iconSize];
+        Glow g(size);
+        Glow icon(iconSize);
+        if (!tiles || !g.scratch || !icon.scratch) {
+            delete[] tiles;
+            tiles = nullptr;
+            return;
+        }
+        RECT all{0,0,iconSize,iconSize};
+        Fill(icon.dc,all,0);
+        Orbits(icon,all);
+        icon.Bake(Icon());
+        Fonts(step);
+        for (int i=0; i<118; ++i) Bake(g,tiles+i*size*size,i+1,step,false);
+    }
+    BYTE* MakeMask(int z, int side, float zoom) {
+        Glow g((side+3)&~3);
+        if (!g.scratch) return nullptr;
+        auto data = new(std::nothrow) BYTE[g.n*g.n];
+        if (!data) return nullptr;
+        Fonts(side,zoom);
+        Bake(g,data,z,side,zoom);
+        return data;
+    }
+    void Legend(HDC dc) const {
+        int active = preview>=0 ? preview : filter;
+        for (int i=0; i<families; ++i) {
+            RECT r = FamilyLabel(i);
+            if (!RectVisible(dc,&r)) continue;
+            int f = legend[i];
+            auto color = palette[f].ink;
+            bool on = f==active;
+            if (on && !pinned) {
+                Fill(dc,r,Mix(color,12));
+                RECT line{r.left,r.bottom-2,r.right,r.bottom};
+                Fill(dc,line,color);
+            }
+            Text(dc,Label,Mix(color,light[f]),r,palette[f].name);
+        }
+    }
+    void Sides(HDC dc) const {
+        for (int i=0; i<2; ++i) {
+            int f = Lanthanoid+i;
+            auto color = palette[f].ink;
+            int level = light[f];
+            RECT tag = Tile(3,6+i);
+            int gap = Px(.043f);
+            InflateRect(&tag,-gap,-gap);
+            SetDCBrushColor(dc,Mix(color,level*44/100));
+            FrameRect(dc,&tag,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
+            Text(dc,Label,Mix(color,level*85/100),Box(2,5.19f+i,1,.32f),i ? L"锕系" : L"镧系");
+            Text(dc,Latin,Mix(color,level*85/100),Box(2,5.49f+i,1,.32f),i ? L"89–103" : L"57–71");
+            SetDCPenColor(dc,Mix(color,level*45/100));
+            MoveToEx(dc,ox+Px(2.58f-.16f*i),oy+Px(7),nullptr);
+            LineTo(dc,ox+Px(2.58f-.16f*i),oy+Px(8.05f+i));
+            LineTo(dc,ox+Px(2.96f),oy+Px(8.05f+i));
+        }
+    }
+
+    void Header(HDC dc) {
         RECT panel = Panel();
         if (!RectVisible(dc,&panel)) return;
-        auto& e = elements[selection-1];
+        int active = preview>=0 ? preview : filter;
+        if (!selection) {
+            int family = active>=0 ? active : Noble;
+            auto color = palette[family].ink;
+            RECT atom = Box(4.39f,1.12f,1.76f,1.76f);
+            atom.right = atom.left+iconSize;
+            atom.bottom = atom.top+iconSize;
+            full[family].Draw(dc,atom,Icon(),iconSize);
+            Particles(dc,atom,color,1.35f);
+            Text(dc,Title,white,Box(6.37f,1.53f,4.5f,.58f),
+                 active>=0 ? palette[active].name : L"元素周期表",DT_LEFT);
+            Text(dc,Latin,color,Box(6.4f,2.13f,4.5f,.32f),L"P E R I O D I C   T A B L E",DT_LEFT);
+            return;
+        }
+        const auto& e = elements[selection-1];
         auto color = palette[e.family].ink;
-        Shape(dc,panel,Mix(color,5),Mix(color,24),Px(.2f));
-        Text(dc,Big,color,Box(2.59f,.34f,2.14f,1.58f),e.symbol);
-        Chinese(dc,selection,true,white,Box(4.82f,.58f,.56f,.63f));
-        Text(dc,Label,color,Box(5.53f,.74f,1.8f,.42f),palette[e.family].name,DT_LEFT);
-        Text(dc,Han,white,Box(4.9f,1.30f,2.47f,.45f),e.english,DT_LEFT);
-        Text(dc,Label,soft,Box(2.93f,2.025f,4.58f,.36f),
-             pinned ? L"已固定 · 再次单击解除" : L"悬停查看 · 单击固定",DT_LEFT);
-        SetDCPenColor(dc,Mix(color,22));
-        MoveToEx(dc,ox+Px(7.43f),oy+Px(.64f),nullptr);
-        LineTo(dc,ox+Px(7.43f),oy+Px(2.36f));
+        Text(dc,Big,color,Box(2.45f,1.32f,1.95f,1.21f),e.symbol);
+        Chinese(dc,selection,true,white,Box(4.29f,1.4f,.55f,.63f));
+        Text(dc,Label,color,Box(5.02f,1.56f,1.56f,.39f),palette[e.family].name,DT_LEFT);
+        Text(dc,Value,white,Box(4.44f,2.04f,2.23f,.36f),e.english,DT_LEFT);
         wchar_t number[8], period[8], group[8];
         std::swprintf(number,ARRAYSIZE(number),L"%d",selection);
         std::swprintf(period,ARRAYSIZE(period),L"%d",e.row>7 ? e.row-2 : e.row);
         std::swprintf(group,ARRAYSIZE(group),L"%d",e.col);
-        auto field = [&](float x, float y, const wchar_t* caption, const wchar_t* value) {
-            Text(dc,Label,soft,Box(x,y,1.76f,.32f),caption,DT_LEFT);
-            Text(dc,Value,white,Box(x,y+.32f,1.76f,.44f),value,DT_LEFT);
+        auto field = [&](float x, float w, const wchar_t* caption, const wchar_t* value) {
+            Text(dc,Label,Mix(color,86),Box(x,1.52f,w,.32f),caption);
+            Text(dc,Value,white,Box(x,1.93f,w,.44f),value);
         };
-        field(7.90f,.62f,L"原子序数",number);
-        field(9.54f,.62f,L"标准原子量",*e.weight ? e.weight : L"—");
-        field(7.90f,1.62f,L"周期",period);
-        field(9.54f,1.62f,L"族",e.row>7 ? L"—" : group);
+        field(6.87f,1.15f,L"原子序数",number);
+        field(8.13f,1.46f,L"标准原子量",*e.weight ? e.weight : L"—");
+        field(9.79f,.87f,L"周期",period);
+        field(10.75f,.79f,L"族",e.row>7 ? L"—" : group);
+    }
+    RECT Bounds(int z, Pose pose) const {
+        RECT r = Tile(z);
+        // Interpolate both endpoints, including the correction that keeps
+        // upper-row popups clear of the bilingual information panel.
+        auto position = [&](int side, bool large) {
+            int x = (r.left+r.right-side)/2, y = (r.top+r.bottom-side)/2;
+            if (x+side>work.right) x=work.right-side;
+            if (x<work.left) x=work.left;
+            if (y+side>work.bottom) y=work.bottom-side;
+            if (y<work.top) y=work.top;
+            if (large && y<oy+Px(3)) y=oy+Px(3);
+            return POINT{x,y};
+        };
+        POINT h=position(hoverSize,false), p=position(zoomSize,true);
+        auto blend=[&](int originValue, int small, int large) {
+            float v = originValue+(small-originValue)*pose.lift;
+            return int(v+(large-v)*pose.zoom+.5f);
+        };
+        int x=blend(r.left,h.x,p.x), y=blend(r.top,h.y,p.y);
+        int side=blend(step,hoverSize,zoomSize);
+        return {x,y,x+side,y+side};
+    }
+    void DrawCard(HDC dc, Card& card, double now) {
+        Pose pose=card.At(now);
+        if (!pose.lift || !card.hover) return;
+        RECT r=Bounds(card.z,pose);
+        if (!RectVisible(dc,&r)) return;
+        int f=elements[card.z-1].family;
+        auto& ink=full[f];
+        SetStretchBltMode(dc,HALFTONE);
+        SetBrushOrgEx(dc,0,0,nullptr);
+        if (!card.model || !pose.zoom) {
+            ink.Draw(dc,r,card.hover,hoverSize);
+            return;
+        }
+        // Rasterize a single set of glyphs while making room for the orbits.
+        // Cross-fading two distinct font sizes would show double lettering.
+        float phase=Card::Ease(pose.zoom*4);
+        int n=r.right-r.left;
+        BYTE* intermediate=phase<1 ? MakeMask(card.z,n,phase) : nullptr;
+        if (intermediate) {
+            ink.Draw(dc,r,intermediate,n);
+            delete[] intermediate;
+        } else ink.Draw(dc,r,card.model,zoomSize);
+        float t=card.orbit ? float(std::fmin((now-card.orbit)/2400.,1.)) : 1;
+        Particles(dc,Model(r),palette[f].ink,6.2831853f*t*(2-t),phase);
+    }
+    void Draw(HDC dc, RGBQUAD* pixels=nullptr) {
+        SelectObject(dc,GetStockObject(DC_BRUSH));
+        SelectObject(dc,GetStockObject(DC_PEN));
+        SetBkMode(dc,TRANSPARENT);
+        RECT clip{};
+        GetClipBox(dc,&clip);
+        // Map the existing byte masks directly into the dirty rectangle.
+        // This avoids 118 separate driver conversions during a color fade.
+        int stride=clip.right-clip.left;
+        if (!pixels || !tiles) Fill(dc,clip,bg);
+        else for (int i=0; i<stride*(clip.bottom-clip.top); ++i)
+            pixels[i]={GetBValue(bg),GetGValue(bg),GetRValue(bg),0};
+        if (!tiles) return;
+        for (int i=0; i<118; ++i) {
+            RECT r=Tile(i+1), visible{};
+            if (!IntersectRect(&visible,&r,&clip)) continue;
+            int f = elements[i].family;
+            BYTE* mask=tiles+i*size*size;
+            if (!pixels) {
+                shades[f].Draw(dc,r,mask,step);
+                continue;
+            }
+            const RGBQUAD* table=shades[f].table;
+            int w=visible.right-visible.left;
+            for (int y=visible.top; y<visible.bottom; ++y) {
+                auto row=mask+(y-r.top)*size+(visible.left-r.left);
+                auto dest=pixels+(y-clip.top)*stride+(visible.left-clip.left);
+                for (int x=0; x<w; ++x) dest[x]=table[row[x]];
+            }
+        }
+        Legend(dc);
+        RECT tags=Box(2,5,1,4.55f);
+        if (RectVisible(dc,&tags)) Sides(dc);
+        Header(dc);
+        double now=Now();
+        for (auto& card : cards) if (card.z && card.z!=selection) DrawCard(dc,card,now);
+        for (auto& card : cards) if (card.z && card.z==selection) DrawCard(dc,card,now);
     }
 
+    void Stop() {
+        if (animating) timer.Stop();
+        animating=false;
+    }
+    void Schedule() {
+        animating=true;
+        if (FAILED(timer.Arm(window,interval))) {
+            Settle();
+            InvalidateRect(window,nullptr,FALSE);
+        }
+    }
+    void ApplyLight(float progress) {
+        for (int i=0; i<families; ++i) {
+            int v=int(source[i]+(target[i]-source[i])*progress+.5f);
+            if (v==light[i]) continue;
+            shades[i].Set(palette[i].ink,v);
+            light[i]=v;
+        }
+        if (progress>=1) fading=false;
+    }
+    void Settle() {
+        Stop();
+        if (fading) ApplyLight(1);
+        for (auto& c : cards) {
+            if (c.z && c.z==selection) c.duration=c.orbit=0;
+            else c.Clear();
+        }
+    }
+    void InvalidateCard(const Card& c) {
+        RECT start=Bounds(c.z,c.from), end=Bounds(c.z,c.to);
+        RECT r{};
+        UnionRect(&r,&start,&end);
+        InflateRect(&r,1,1);
+        InvalidateRect(window,&r,FALSE);
+    }
+    Card& Activate(int z) {
+        for (auto& c : cards) if (c.z==z) return c;
+        Card* use=&cards[0];
+        for (auto& c : cards) {
+            if (!c.z) { use=&c; break; }
+            if (c.start<use->start) use=&c;
+        }
+        if (use->z) {
+            InvalidateCard(*use);
+            use->Clear();
+        }
+        use->z=z;
+        use->hover=MakeMask(z,hoverSize,false);
+        return *use;
+    }
+    void EndDrag() {
+        if (dragDC) DeleteDC(dragDC);
+        if (dragImage) DeleteObject(dragImage);
+        dragDC = nullptr;
+        dragImage = nullptr;
+        dragging = pressed = false;
+    }
+    // Moving the whole table is the only continuous full-screen update.
+    // Keep one movable surface just for the duration of the gesture.
+    bool MoveTable(HDC dc, RECT clip) {
+        int w = Px(18), h = Px(9.55f);
+        if (!dragDC) {
+            dragDC = CreateCompatibleDC(dc);
+            if (!dragDC) return false;
+            dragImage = CreateCompatibleBitmap(dc,w,h);
+            if (!dragImage || !SelectObject(dragDC,dragImage)) {
+                EndDrag();
+                return false;
+            }
+            SetViewportOrgEx(dragDC,-ox,-oy,nullptr);
+            Draw(dragDC);
+            SetViewportOrgEx(dragDC,0,0,nullptr);
+        }
+        int state = SaveDC(dc);
+        BitBlt(dc,ox,oy,w,h,dragDC,0,0,SRCCOPY);
+        ExcludeClipRect(dc,ox,oy,ox+w,oy+h);
+        Fill(dc,clip,bg);
+        RestoreDC(dc,state);
+        return true;
+    }
+    void Change(int hit, bool click) {
+        int next = hit>0 ? hit : 0;
+        int label = hit<0 ? -1-hit : -1;
+        bool lock = click && next!=0;
+        if (!click && selection==next && label==preview && !pinned && !dragging) return;
+        bool redraw = pinned || lock || preview!=label || click || dragging;
+        bool animate = !dragging && allowMotion();
+        if (!animate && animating) redraw=true;
+        Card* incoming = next ? &Activate(next) : nullptr;
+        if (lock && !incoming->model) incoming->model=MakeMask(next,zoomSize,true);
+        double now=Now();
+        for (auto& c : cards) {
+            if (!c.z || &c==incoming || !c.to.lift) continue;
+            c.Aim({},now,animate);
+            InvalidateCard(c);
+            if (!c.duration) c.Clear();
+        }
+        if (incoming) {
+            incoming->Aim({1,lock ? 1.f : 0.f},now,animate);
+            InvalidateCard(*incoming);
+        }
+        pinned = lock;
+        selection = next;
+        preview = label;
+        if (click) {
+            if (label>=0 && filter==label) label=preview=-1;
+            if (!next) filter=label;
+        }
+        if (redraw) {
+            int active=preview>=0 ? preview : filter;
+            fading=false;
+            for (int i=0; i<families; ++i) {
+                source[i]=light[i];
+                target[i]=pinned || (active>=0 && active!=i) ? 22 : 100;
+                fading|=source[i]!=target[i];
+            }
+            fadeStart=now;
+        }
+        bool busy=fading;
+        for (auto& c : cards) busy|=c.duration>0 || c.orbit>0;
+        if (!animate || !busy) Settle();
+        else if (!animating) Schedule();
+        RECT panel = Panel();
+        InvalidateRect(window,redraw ? nullptr : &panel,FALSE);
+    }
 public:
-    ~Elements() override { ClearFonts(); }
-    HRESULT Open(HWND host, const wchar_t*, const Options&) override {
+    explicit Elements(double (*clock)()=Counter, bool (*preference)()=MotionEnabled)
+        : Now(clock), allowMotion(preference) {}
+    ~Elements() override {
+        Stop();
+        EndDrag();
+        ClearFonts();
+        delete[] tiles;
+        for (auto& c : cards) c.Clear();
+    }
+    HRESULT Open(HWND host, const wchar_t*, const Options& options) override {
         window = host;
+        interval = 1./(options.fps>0 ? options.fps : 60);
+        for (int i=0; i<families; ++i) {
+            full[i].Set(palette[i].ink,100);
+            shades[i]=full[i];
+            light[i]=source[i]=target[i]=100;
+        }
         Resize();
-        return step > 0 ? S_OK : E_INVALIDARG;
+        if (step<=0) return E_INVALIDARG;
+        return tiles ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT SetPlaying(bool enable) override {
         if (enable == playing) return S_OK;
@@ -411,57 +877,157 @@ public:
             InvalidateRect(window,nullptr,FALSE);
         } else {
             stats.seconds += (GetTickCount64()-started)/1000.;
-            down = 0;
+            EndDrag();
+            preview=-1;
+            if (!pinned) selection=0;
+            for (int i=0; i<families; ++i)
+                target[i]=pinned || (filter>=0 && filter!=i) ? 22 : 100;
+            ApplyLight(1);
+            Settle();
         }
         return S_OK;
     }
     void Resize() override {
-        RECT work{};
-        if (!GetClientRect(window,&work) || IsRectEmpty(&work)) return;
-        MONITORINFO mi{};
-        mi.cbSize = sizeof(mi);
-        if (GetMonitorInfoW(MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST),&mi) &&
-            work.right == mi.rcMonitor.right-mi.rcMonitor.left &&
-            work.bottom == mi.rcMonitor.bottom-mi.rcMonitor.top) {
-            work = mi.rcWork;
-            OffsetRect(&work,-mi.rcMonitor.left,-mi.rcMonitor.top);
-        } else work.bottom -= work.bottom/20;
-        int w = work.right-work.left, h = work.bottom-work.top;
-        step = std::fmin(w/20.75f,h/11.32f);
-        ox = work.left+(w-Px(18))/2+Px(.62f);
-        oy = work.top+(h-Px(11.20f))/2+Px(1.75f);
-        Fonts();
+        RECT old = work;
+        int previous = step, x = ox, y = oy;
+        Reset(window);
+        if (step<=0) return;
+        EndDrag();
+        if (previous==step && tiles && EqualRect(&work,&old)) {
+            ox=x;
+            oy=y;
+            return;
+        }
+        Settle();
+        if (previous!=step || !tiles) {
+            ClearFonts();
+            for (auto& c : cards) c.Clear();
+            MakeTiles();
+            if (selection && tiles) {
+                auto& c=Activate(selection);
+                if (pinned) c.model=MakeMask(selection,zoomSize,true);
+                c.to={1,pinned ? 1.f : 0.f};
+            }
+        }
         if (playing) InvalidateRect(window,nullptr,FALSE);
     }
     void Paint(HDC dc) override {
         if (!playing || !dc) return;
         RECT clip{};
         if (GetClipBox(dc,&clip) <= NULLREGION) return;
-        int state = SaveDC(dc);
-        SelectObject(dc,GetStockObject(DC_BRUSH));
-        SelectObject(dc,GetStockObject(DC_PEN));
-        SetDCBrushColor(dc,bg);
-        FillRect(dc,&clip,static_cast<HBRUSH>(GetStockObject(DC_BRUSH)));
-        SetBkMode(dc,TRANSPARENT);
-        if (clip.top < oy) Header(dc);
-        RECT rowNumbers=Box(-.5f,0,.5f,7), lowerLabels=Box(0,5,3,4.4f);
-        if (RectVisible(dc,&rowNumbers) || RectVisible(dc,&lowerLabels)) Sides(dc);
-        for (int z=1; z<=118; ++z) Card(dc,z);
-        Details(dc);
-        RestoreDC(dc,state);
+        if (dragging && MoveTable(dc,clip)) {
+            ++stats.frames;
+            return;
+        }
+        int w = clip.right-clip.left, h = clip.bottom-clip.top;
+        // Buffer only the invalid rectangle. Timer ticks touch a single cell.
+        HDC frame = CreateCompatibleDC(dc);
+        BITMAPINFO info{};
+        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=w;
+        info.bmiHeader.biHeight=-h;
+        info.bmiHeader.biPlanes=1;
+        info.bmiHeader.biBitCount=32;
+        RGBQUAD* pixels=nullptr;
+        HBITMAP bitmap=frame ? CreateDIBSection(frame,&info,DIB_RGB_COLORS,
+                                                reinterpret_cast<void**>(&pixels),nullptr,0) : nullptr;
+        if (bitmap && SelectObject(frame,bitmap)) {
+            SetViewportOrgEx(frame,-clip.left,-clip.top,nullptr);
+            Draw(frame,pixels);
+            BitBlt(dc,clip.left,clip.top,w,h,frame,clip.left,clip.top,SRCCOPY);
+        } else {
+            int saved = SaveDC(dc);
+            Draw(dc);
+            RestoreDC(dc,saved);
+        }
+        if (frame) DeleteDC(frame);
+        if (bitmap) DeleteObject(bitmap);
         ++stats.frames;
     }
-    void Mouse(UINT msg, WPARAM, POINT p) override {
-        if (!playing) return;
-        if (msg == WM_MOUSELEAVE) { down=0; return; }
-        if (pinned && msg == WM_MOUSEMOVE) return;
-        int z = Hit(p);
-        if (msg == WM_LBUTTONDOWN) down = z;
-        if (msg == WM_LBUTTONUP) {
-            if (z && down == z) Change(z,!(pinned && z == selection));
-            down = 0;
+    void Message(UINT msg, WPARAM id, LPARAM) override {
+        if (msg!=WM_TIMER || id!=animationTimer || !animating) return;
+        if (!allowMotion()) {
+            Settle();
+            InvalidateRect(window,nullptr,FALSE);
+            return;
         }
-        if (!pinned && z && !down && msg == WM_MOUSEMOVE) Change(z,false);
+        double now=Now();
+        if (fading) {
+            ApplyLight(Card::Ease((now-fadeStart)/200));
+            InvalidateRect(window,nullptr,FALSE);
+        }
+        bool busy=fading;
+        for (auto& c : cards) {
+            if (!c.z) continue;
+            if (c.duration) {
+                InvalidateCard(c);
+                if (now-c.start>=c.duration) {
+                    c.duration=0;
+                    if (!c.to.lift) c.Clear();
+                    else if (!c.to.zoom) {
+                        c.orbit=0;
+                        delete[] c.model;
+                        c.model=nullptr;
+                    }
+                }
+            } else if (c.orbit) {
+                RECT r=Bounds(c.z,c.to);
+                InvalidateRect(window,&r,FALSE);
+            }
+            if (c.orbit && now-c.orbit>=2400) c.orbit=0;
+            busy|=c.duration>0 || c.orbit>0;
+        }
+        if (busy) Schedule();
+        else Stop();
+    }
+    void Mouse(UINT msg, WPARAM, POINT p) override {
+        if (!playing || step<=0) return;
+        if (msg == WM_MOUSELEAVE) {
+            EndDrag();
+            if (!pinned) Change(0,false);
+            return;
+        }
+        int hit=Hit(p);
+        // Crossing the narrow dark gutter should not flash the title or
+        // restart both animations before the neighboring cell is reached.
+        if (!hit && msg==WM_MOUSEMOVE && selection && !pinned) {
+            RECT keep=Tile(selection);
+            InflateRect(&keep,Px(.04f),Px(.04f));
+            if (PtInRect(&keep,p)) hit=selection;
+        }
+        if (msg==WM_LBUTTONDOWN) {
+            anchor=p;
+            origin={ox,oy};
+            pressed=true;
+            down=hit;
+        } else if (msg==WM_MOUSEMOVE && !pressed && !pinned) {
+            Change(hit,false);
+        } else if (pressed && (msg==WM_MOUSEMOVE || msg==WM_LBUTTONUP)) {
+            int dx=p.x-anchor.x, dy=p.y-anchor.y;
+            RECT panel = Panel();
+            if (!dragging && !pinned && (down>0 || PtInRect(&panel,anchor)) &&
+                (std::abs(dx)>5 || std::abs(dy)>5)) {
+                dragging=true;
+                Change(0,false);
+            }
+            if (dragging) {
+                auto limit=[](int v,int a,int b){return v<a ? a : v>b ? b : v;};
+                int x=limit(origin.x+dx,work.left,work.right-Px(18));
+                int y=limit(origin.y+dy,work.top,work.bottom-Px(9.55f));
+                if (x!=ox || y!=oy) {
+                    ox=x;
+                    oy=y;
+                    InvalidateRect(window,nullptr,FALSE);
+                }
+            }
+            if (msg==WM_LBUTTONUP) {
+                if (!dragging) {
+                    if (pinned) Change(0,false);
+                    else if (down==hit) Change(hit,true);
+                }
+                EndDrag();
+            }
+        }
     }
     Statistics Stats() override {
         Statistics current = stats;

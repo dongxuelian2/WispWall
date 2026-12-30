@@ -2,6 +2,7 @@
 #include "coverage.h"
 #include "desktop.h"
 #include "login.h"
+#include "daily.h"
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wtsapi32.h>
@@ -10,20 +11,34 @@
 #include <strsafe.h>
 #include <wrl/client.h>
 #include <cwchar>
+#include <memory>
+#include <new>
 
 namespace {
 using Microsoft::WRL::ComPtr;
 constexpr wchar_t controlClass[] = L"WispWall.Control.1", wallClass[] = L"WispWall.Surface";
 constexpr UINT trayEvent = WM_APP+1, inspect = WM_APP+2, retry = WM_APP+3, failure = WM_APP+4;
-constexpr UINT refreshTimer = 1, retryTimer = 2;
-constexpr unsigned limit = 32;
+constexpr UINT refreshTimer = 1, retryTimer = 2, dailyTimer = 3;
+constexpr unsigned limit = daily::monitors;
 HINSTANCE instance;
 HWND control;
 UINT taskbar;
 bool manual, locked, off, suspended, global, watching, input, pending, busy, shuttingDown;
+daily::State schedule;
+DWORD attempted;
+bool choosing, tracking;
+struct Previous {
+    Source before, after;
+    Options options;
+    unsigned monitor=0;
+    void Clear() { before.kind=Kind::None; }
+} previous;
 unsigned count;
 HWINEVENTHOOK hooks[7];
 HPOWERNOTIFY power;
+constexpr wchar_t batteryValue[]=L"PauseOnBattery";
+HPOWERNOTIFY powerSource;
+bool pauseOnBattery, batteryBlocked;
 enum class Action : unsigned { Settings, Play, Pause, Resume, Stop, Status, Restore };
 struct Request {
     Action action = Action::Settings;
@@ -124,7 +139,31 @@ bool Any() {
     for (auto& slot : slots) if (slot.Active()) return true;
     return false;
 }
-bool Blocked() { return manual || off || locked || suspended; }
+bool Blocked() { return manual || off || locked || suspended || batteryBlocked; }
+
+// Keep the last known source over a transient unknown reading during resume.
+void ReadPowerSource() {
+    SYSTEM_POWER_STATUS state{};
+    if (pauseOnBattery && GetSystemPowerStatus(&state) && state.ACLineStatus<=1)
+        batteryBlocked=state.ACLineStatus==0;
+}
+void ConfigureBattery(bool enabled) {
+    pauseOnBattery=enabled;
+    if (enabled) {
+        if (!powerSource) powerSource=RegisterPowerSettingNotification(
+            control,&GUID_ACDC_POWER_SOURCE,DEVICE_NOTIFY_WINDOW_HANDLE);
+        ReadPowerSource();
+    } else {
+        if (powerSource) UnregisterPowerSettingNotification(powerSource);
+        powerSource=nullptr;
+        batteryBlocked=false;
+    }
+}
+void LoadBatteryPolicy() {
+    DWORD value=0, bytes=sizeof(value);
+    if (RegGetValueW(HKEY_CURRENT_USER,login::stateKey,batteryValue,RRF_RT_REG_DWORD,
+                     nullptr,&value,&bytes)==ERROR_SUCCESS && value==1) ConfigureBattery(true);
+}
 
 void Tray(DWORD command, const wchar_t* info = nullptr) {
     NOTIFYICONDATAW data{};
@@ -134,7 +173,8 @@ void Tray(DWORD command, const wchar_t* info = nullptr) {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = trayEvent;
     data.hIcon = AppIcon();
-    StringCchCopyW(data.szTip,ARRAYSIZE(data.szTip),manual ? L"WispWall · 已暂停" : L"WispWall · 壁纸设置");
+    StringCchCopyW(data.szTip,ARRAYSIZE(data.szTip),manual ? L"WispWall · 手动暂停" :
+                   batteryBlocked ? L"WispWall · 电池供电，已自动暂停" : L"WispWall · 壁纸设置");
     if (info) {
         data.uFlags |= NIF_INFO;
         data.dwInfoFlags = NIIF_WARNING;
@@ -154,7 +194,8 @@ void Failed(Slot& slot, HRESULT hr) {
         slot.source.kind == Kind::Video ? L"请检查视频格式和系统媒体解码器。" :
         L"请检查文件、显卡驱动和着色器。");
     slot.Clear();
-    if (Any()) Tray(NIM_MODIFY,message);
+    if (choosing) return;
+    if (Any() || schedule.date) Tray(NIM_MODIFY,message);
     else { Warn(message); if (!SettingsOpen()) PostQuitMessage(1); }
     SyncSettings();
 }
@@ -290,12 +331,13 @@ void CALLBACK Changed(HWINEVENTHOOK, DWORD event, HWND w, LONG object, LONG chil
         !w || (GetWindowLongW(w,GWL_STYLE) & WS_CHILD))) return;
     RefreshLater();
 }
-void Watch() {
-    if (watching) return;
-    watching = true;
-    Tray(NIM_ADD);
-    WTSRegisterSessionNotification(control,NOTIFY_FOR_THIS_SESSION);
-    power = RegisterPowerSettingNotification(control,&GUID_SESSION_DISPLAY_STATUS,DEVICE_NOTIFY_WINDOW_HANDLE);
+void TrackCoverage(bool needed) {
+    if (needed==tracking) return;
+    tracking=needed;
+    if (!needed) {
+        for (auto& hook : hooks) if (hook) { UnhookWinEvent(hook); hook=nullptr; }
+        return;
+    }
     constexpr DWORD ranges[][2] = {
         {EVENT_SYSTEM_FOREGROUND,EVENT_SYSTEM_FOREGROUND},
         {EVENT_SYSTEM_MOVESIZEEND,EVENT_SYSTEM_MOVESIZEEND},
@@ -308,6 +350,16 @@ void Watch() {
     for (unsigned i=0; i<ARRAYSIZE(ranges); ++i)
         hooks[i] = SetWinEventHook(ranges[i][0],ranges[i][1],nullptr,Changed,0,0,
                                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+}
+void Watch() {
+    if (!watching) {
+        watching=true;
+        Tray(NIM_ADD);
+        WTSRegisterSessionNotification(control,NOTIFY_FOR_THIS_SESSION);
+        power=RegisterPowerSettingNotification(control,&GUID_SESSION_DISPLAY_STATUS,DEVICE_NOTIFY_WINDOW_HANDLE);
+    }
+    // A daily schedule with only a static image needs no coverage hooks.
+    TrackCoverage(Any());
 }
 
 // Coverage events are coalesced. No repeating visibility probe is installed.
@@ -349,14 +401,17 @@ void Refresh(bool layout = false) {
     }
     if (retryShell) SetTimer(control,retryTimer,2000,nullptr);
     UpdateInput();
+    TrackCoverage(Any());
     busy = false;
 }
 
-HRESULT SetImage(const Source& src, unsigned monitor) {
+// A single display is identified by its desktop rectangle, not the order
+// returned by IDesktopWallpaper (which can differ from EnumDisplayMonitors).
+HRESULT DesktopImage(unsigned monitor,const wchar_t* set,LPWSTR* current=nullptr) {
     ComPtr<IDesktopWallpaper> desktop;
     HRESULT hr = CoCreateInstance(CLSID_DesktopWallpaper,nullptr,CLSCTX_ALL,IID_PPV_ARGS(&desktop));
     if (FAILED(hr)) return hr;
-    if (!monitor) return desktop->SetWallpaper(nullptr,src.path);
+    if (!monitor) return set ? desktop->SetWallpaper(nullptr,set) : E_INVALIDARG;
     UINT n = 0;
     hr = desktop->GetMonitorDevicePathCount(&n);
     if (FAILED(hr)) return hr;
@@ -365,13 +420,20 @@ HRESULT SetImage(const Source& src, unsigned monitor) {
         if (FAILED(desktop->GetMonitorDevicePathAt(i,&device))) continue;
         RECT r;
         bool match = SUCCEEDED(desktop->GetMonitorRECT(device,&r)) && EqualRect(&r,&screens[monitor-1].bounds);
-        if (match) hr = desktop->SetWallpaper(device,src.path);
+        if (match) hr = current ? desktop->GetWallpaper(device,current) : desktop->SetWallpaper(device,set);
         CoTaskMemFree(device);
         if (match) return hr;
     }
     return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 }
+HRESULT SetImage(const Source& src,unsigned monitor) {
+    return DesktopImage(monitor,src.path);
+}
 } // namespace
+
+bool DailyEnabled() { return schedule.date!=0; }
+unsigned DailyMonitor() { return schedule.monitor; }
+static void CheckDaily(bool rearm);
 
 bool StartsAtLogin() { return login::Enabled(); }
 
@@ -397,6 +459,37 @@ bool StartAtLogin(bool enabled) {
 static void RememberIfEnabled() {
     if (StartsAtLogin() && !RememberDesktop()) Tray(NIM_MODIFY,L"无法保存登录恢复设置。");
 }
+void SetGlobalPause(bool enabled) {
+    if (global == enabled) return;
+    global = enabled;
+    Refresh();
+    RememberIfEnabled();
+}
+bool PlaybackPaused() { return manual; }
+bool PauseOnBattery() { return pauseOnBattery; }
+bool BatteryBlocked() { return batteryBlocked; }
+bool SetBatteryPause(bool enabled) {
+    if (enabled==pauseOnBattery) return true;
+    DWORD value=enabled ? 1 : 0;
+    if (RegSetKeyValueW(HKEY_CURRENT_USER,login::stateKey,batteryValue,REG_DWORD,
+                        &value,sizeof(value))!=ERROR_SUCCESS) return false;
+    const bool wasBlocked=batteryBlocked;
+    ConfigureBattery(enabled);
+    if (wasBlocked!=batteryBlocked) {
+        if (watching) Tray(NIM_MODIFY);
+        if (!Blocked()) CheckDaily(false);
+        Refresh();
+    }
+    SyncPlayback();
+    return true;
+}
+void PausePlayback(bool pause) {
+    manual = pause;
+    Tray(NIM_MODIFY);
+    if (!pause) CheckDaily(false);
+    Refresh();
+    SyncPlayback();
+}
 static void RestoreDesktop() {
     login::Saved rows[limit]{};
     unsigned n=login::Read(rows,limit);
@@ -414,32 +507,66 @@ static void RestoreDesktop() {
             global=r.global!=0;
         }
     }
-    if (!Any()) { PostQuitMessage(0); return; }
+    if (!Any() && !DailyEnabled()) { PostQuitMessage(0); return; }
     Watch();
+    CheckDaily(false);
     Refresh();
 }
 
+// A static image has no renderer slot. Check the real Windows wallpaper
+// rather than relying on a stale path. Never import the user's unrelated
+// desktop background into the library when opening the settings window.
+static bool Current(unsigned monitor,Source& src,Options& options,daily::Pool* pool=nullptr,
+                    const Source* expected=nullptr) {
+    src={};
+    options={};
+    if (monitor>count || !count) return false;
+    std::unique_ptr<Library> loaded;
+    const Library* catalog=pool ? &pool->library : nullptr;
+    bool uniform=true;
+    for (unsigned i=0; i<count; ++i) {
+        if (monitor && monitor!=i+1) continue;
+        Source value;
+        Options settings;
+        if (auto slot=FindSlot(screens[i])) {
+            value=slot->source;
+            settings=slot->options;
+        } else {
+            LPWSTR path=nullptr;
+            if (SUCCEEDED(DesktopImage(i+1,nullptr,&path)) && path && *path) {
+                if (expected) {
+                    if (expected->kind==Kind::Image && !lstrcmpiW(expected->path,path)) value=*expected;
+                } else {
+                    if (!catalog && !loaded) {
+                        loaded.reset(new(std::nothrow) Library);
+                        if (loaded && loaded->Load()) catalog=loaded.get();
+                    }
+                    int pos=catalog ? catalog->Find(path) : -1;
+                    if (pos>=0 && catalog->items[pos].kind==Kind::Image) value=catalog->items[pos];
+                }
+            }
+            CoTaskMemFree(path);
+        }
+        if (pool) pool->Avoid(value.path);
+        if (value.kind==Kind::None) uniform=false;
+        else if (src.kind==Kind::None) { src=value; options=settings; }
+        else if (!daily::Same(src,value) || !daily::SameOptions(options,settings)) uniform=false;
+        if (!uniform && !pool) break;
+    }
+    if (!uniform) { src={}; options={}; }
+    return uniform;
+}
 bool ReadOptions(unsigned m, Source& src, Options& options, bool& globalPause) {
-    globalPause = global;
-    if (m > count || !count) return false;
-    Slot* slot = FindSlot(screens[m ? m-1 : 0]);
-    if (!slot) return false;
-    src = slot->source;
-    options = slot->options;
-    return true;
+    globalPause=global;
+    return Current(m,src,options);
 }
 
-bool ApplySource(unsigned monitor, const wchar_t* inputPath, const Options& options, bool globalPause) {
-    if (busy || shuttingDown) return false;
-    if (monitor > count || !count) return Warn(L"找不到目标显示器。");
-    if (!options.fps || options.fps > 240 || options.scale < 25 || options.scale > 100 ||
-        !options.inputHz || options.inputHz > 120) return Warn(L"场景参数超出范围。");
-    Source src;
-    if (const auto problem = ResolveSource(inputPath,src)) return Warn(problem);
+#include "image_history.h"
+static bool ApplyResolved(unsigned monitor,const Source& src,const Options& options,bool globalPause) {
     busy = true;
-    if (src.kind == Kind::Image && FAILED(SetImage(src,monitor))) {
+    if (src.kind == Kind::Image && (!RememberImage(monitor,src.path) || !FinishImage(SetImage(src,monitor)))) {
         busy = false;
-        return Warn(L"Windows 无法设置此图片，请检查图片格式和系统个性化设置。");
+        return choosing ? false : Warn(L"Windows 无法设置此图片，请检查图片格式和系统个性化设置。");
     }
     if (!monitor) for (auto& slot : slots) slot.Clear();
     for (unsigned i=0; i<count; ++i) {
@@ -450,25 +577,178 @@ bool ApplySource(unsigned monitor, const wchar_t* inputPath, const Options& opti
         if (!slot) for (auto& candidate : slots) {
             if (!candidate.Active()) { slot = &candidate; break; }
         }
-        if (!slot) { busy = false; return Warn(L"已达到显示器数量上限。"); }
+        if (!slot) { busy = false; return choosing ? false : Warn(L"已达到显示器数量上限。"); }
         StringCchCopyW(slot->device,CCHDEVICENAME,screens[i].device);
         slot->source = src;
         slot->options = options;
     }
     global = globalPause;
-    manual = false;
+    if (!choosing) manual = false;
     if (Any()) Watch();
     busy = false;
     if (Any()) {
         Tray(NIM_MODIFY);
         Refresh();
-    } else if (!SettingsOpen()) PostQuitMessage(0);
+    } else {
+        TrackCoverage(false);
+        UpdateInput();
+        if (!SettingsOpen() && !DailyEnabled()) PostQuitMessage(0);
+    }
+    if (src.kind!=Kind::Image) {
+        for (unsigned i=0; i<count; ++i)
+            if ((!monitor || monitor==i+1) && !FindSlot(screens[i])) return false;
+    }
+    RememberIfEnabled();
+    return true;
+}
+
+static bool ArmDaily() {
+    SYSTEMTIME now{};
+    GetSystemTime(&now);
+    return SetTimer(control,dailyTimer,daily::UntilMidnight(now),nullptr)!=0;
+}
+bool SetDaily(bool enabled,unsigned monitor) {
+    if (busy || choosing || shuttingDown || (enabled && (!count || monitor>count))) return false;
+    if (enabled==DailyEnabled() && (!enabled || monitor==DailyMonitor())) return true;
+    // Enabling schedules tomorrow. The separate "shuffle now" command is
+    // the only reason to replace an explicitly chosen wallpaper immediately.
+    daily::State next;
+    if (enabled) {
+        next.monitor=monitor;
+        next.date=daily::Today();
+        if (!ArmDaily()) return false;
+    }
+    if (!daily::Write(next)) {
+        if (!DailyEnabled()) KillTimer(control,dailyTimer);
+        return false;
+    }
+    schedule=next;
+    attempted=0;
+    if (enabled) Watch();
+    else {
+        KillTimer(control,dailyTimer);
+        if (!Any() && !SettingsOpen()) PostQuitMessage(0);
+    }
+    return true;
+}
+
+static bool AffectsDaily(unsigned monitor) {
+    return DailyEnabled() && (!monitor || !DailyMonitor() || monitor==DailyMonitor());
+}
+static void RecordChoice(const wchar_t* path) {
+    schedule.date=daily::Today();
+    StringCchCopyW(schedule.last,ARRAYSIZE(schedule.last),path);
+    if (!daily::Write(schedule)) Tray(NIM_MODIFY,L"无法保存每日随机的切换记录。");
+}
+static const daily::Folders& Downloads() {
+    static daily::Folders paths;
+    static bool ready=false;
+    if (!ready) { paths.Locate(); ready=true; }
+    return paths;
+}
+bool IsDownloaded(const Source& src) { return Downloads().Matches(src); }
+bool ShuffleNow(unsigned monitor) {
+    if (busy || choosing || shuttingDown || !count || monitor>count) return false;
+    std::unique_ptr<Library> library(new(std::nothrow) Library);
+    if (!library || !library->Load()) return false;
+    choosing=true;
+    daily::Pool pool{*library,Downloads()};
+    if (AffectsDaily(monitor)) pool.Avoid(schedule.last,1);
+    Source before;
+    Options options;
+    bool uniform=Current(monitor,before,options,&pool);
+    LARGE_INTEGER counter{};
+    QueryPerformanceCounter(&counter);
+    bool ok=pool.Pick(counter.LowPart,[&](const Source& src) {
+        if (uniform && daily::Same(before,src)) return false;
+        if (!ApplyResolved(monitor,src,options,global)) return false;
+        previous.Clear();
+        if (uniform && (daily::Eligible(before) || before.path[0]==L':') && library->Find(before.path)>=0)
+            previous={before,src,options,monitor};
+        if (AffectsDaily(monitor)) RecordChoice(src.path);
+        return true;
+    });
+    choosing=false;
+    if (ok) SyncSettings();
+    return ok;
+}
+bool CanUndoShuffle(unsigned monitor) {
+    if (busy || choosing || shuttingDown || previous.before.kind==Kind::None ||
+        monitor!=previous.monitor) return false;
+    Source current;
+    Options options;
+    if (!Current(monitor,current,options,nullptr,&previous.after) || !daily::Same(current,previous.after)) {
+        previous.Clear();
+        return false;
+    }
+    return true;
+}
+bool UndoShuffle(unsigned monitor) {
+    if (!CanUndoShuffle(monitor)) return false;
+    std::unique_ptr<Library> library(new(std::nothrow) Library);
+    Source saved;
+    if (!library || !library->Load() || library->Find(previous.before.path)<0 ||
+        ResolveSource(previous.before.path,saved) || !daily::Same(saved,previous.before)) {
+        previous.Clear();
+        return false;
+    }
+    choosing=true;
+    bool ok=ApplyResolved(monitor,saved,previous.options,global);
+    choosing=false;
+    if (ok && AffectsDaily(monitor)) RecordChoice(saved.path);
+    previous.Clear();
+    if (ok) SyncSettings();
+    return ok;
+}
+static void CheckDaily(bool rearm) {
+    if (shuttingDown || !DailyEnabled()) return;
+    if (rearm && !ArmDaily()) Tray(NIM_MODIFY,L"无法设置每日随机计时器。");
+    DWORD today=daily::Today();
+    if (!schedule.Due(today,count,Blocked()) || attempted==today) return;
+    if (busy || choosing) { SetTimer(control,retryTimer,400,nullptr); return; }
+    attempted=today;
+    ShuffleNow(DailyMonitor());
+}
+
+bool ApplySource(unsigned monitor, const wchar_t* inputPath, const Options& options, bool globalPause) {
+    if (busy || choosing || shuttingDown) return false;
+    if (monitor > count || !count) return Warn(L"找不到目标显示器。");
+    if (!options.fps || options.fps > 240 || options.scale < 25 || options.scale > 100 ||
+        !options.inputHz || options.inputHz > 120) return Warn(L"场景参数超出范围。");
+    Source src;
+    if (const auto problem = ResolveSource(inputPath,src)) return Warn(problem);
+    previous.Clear();
+    if (!ApplyResolved(monitor,src,options,globalPause)) return false;
+    // An explicit CLI or UI choice wins over a pending automatic change.
+    if (AffectsDaily(monitor) && schedule.date<daily::Today()) RecordChoice(src.path);
+    return true;
+}
+
+bool CancelSource(unsigned monitor,const Source& expected) {
+    if (busy || choosing || shuttingDown || !count || monitor>count || expected.kind==Kind::None) return false;
+    Source active;
+    Options settings;
+    if (!Current(monitor,active,settings,nullptr,&expected) || !daily::Same(active,expected)) return false;
+    busy=true;
+    bool restored=true;
+    if (expected.kind==Kind::Image) restored=RestoreImages(monitor,expected.path);
+    else {
+        for (unsigned i=0;i<count;++i) {
+            if (monitor && i+1!=monitor) continue;
+            if (auto slot=FindSlot(screens[i])) slot->Clear();
+        }
+    }
+    busy=false;
+    if (!restored) return false;
+    previous.Clear();
+    Refresh();
     RememberIfEnabled();
     return true;
 }
 
 void StopUsing(const wchar_t* path) {
     if (busy || shuttingDown) return;
+    if (!lstrcmpiW(previous.before.path,path) || !lstrcmpiW(previous.after.path,path)) previous.Clear();
     busy = true;
     for (auto& slot : slots)
         if (slot.Active() && !lstrcmpiW(slot.source.path,path)) slot.Clear();
@@ -478,12 +758,12 @@ void StopUsing(const wchar_t* path) {
 }
 
 void SettingsClosed() {
-    if (!Any() && !shuttingDown) PostQuitMessage(0);
+    if (!Any() && !DailyEnabled() && !shuttingDown) PostQuitMessage(0);
 }
 
 namespace {
 bool Dispatch(const Request& request) {
-    if (busy || shuttingDown) return false;
+    if (busy || choosing || shuttingDown) return false;
     switch (request.action) {
     case Action::Settings: ShowSettings(control); return true;
     case Action::Play: {
@@ -493,17 +773,16 @@ bool Dispatch(const Request& request) {
     }
     case Action::Pause:
     case Action::Resume:
-        manual = request.action == Action::Pause;
-        Tray(NIM_MODIFY);
-        Refresh();
+        PausePlayback(request.action == Action::Pause);
         return true;
     case Action::Stop:
         if (request.monitor > count) return false;
+        previous.Clear();
         if (request.monitor) {
             auto slot = FindSlot(screens[request.monitor-1]);
             if (slot) slot->Clear();
             RememberIfEnabled();
-            if (Any() || SettingsOpen()) { Refresh(); SyncSettings(); return true; }
+            if (Any() || DailyEnabled() || SettingsOpen()) { Refresh(); SyncSettings(); return true; }
         }
         PostQuitMessage(0);
         return true;
@@ -513,10 +792,15 @@ bool Dispatch(const Request& request) {
 
 void Menu() {
     HMENU menu = CreatePopupMenu();
+    unsigned monitor=DailyMonitor(), undoMonitor=previous.monitor;
     AppendMenuW(menu,MF_STRING,1,L"打开壁纸库…");
-    AppendMenuW(menu,MF_STRING | (StartsAtLogin() ? MF_CHECKED : 0),5,L"开机自启动");
-    AppendMenuW(menu,MF_STRING,2,manual ? L"继续播放" : L"暂停全部");
-    AppendMenuW(menu,MF_STRING | (global ? MF_CHECKED : 0),3,L"任一屏幕遮挡时全部暂停");
+    AppendMenuW(menu,MF_STRING,6,L"随机换一张");
+    if (CanUndoShuffle(undoMonitor)) AppendMenuW(menu,MF_STRING,7,L"恢复上一张");
+    if (batteryBlocked) {
+        AppendMenuW(menu,MF_STRING|MF_GRAYED,0,L"电池供电，已自动暂停");
+        AppendMenuW(menu,MF_STRING|(manual ? MF_CHECKED : 0),2,L"插电后保持暂停");
+    } else AppendMenuW(menu,MF_STRING,2,manual ? L"继续播放" : L"暂停全部");
+    AppendMenuW(menu,MF_STRING,5,L"设置…");
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     AppendMenuW(menu,MF_STRING,4,L"退出并还原桌面");
     POINT point;
@@ -526,20 +810,20 @@ void Menu() {
     DestroyMenu(menu);
     PostMessageW(control,WM_NULL,0,0);
     if (id == 1) ShowSettings(control);
-    if (id == 2) { manual = !manual; Tray(NIM_MODIFY); Refresh(); }
-    if (id == 3) { global = !global; Refresh(); RememberIfEnabled(); SyncSettings(); }
+    if (id == 2) PausePlayback(!manual);
     if (id == 4) PostQuitMessage(0);
-    if (id == 5) {
-        if(!StartAtLogin(!StartsAtLogin())) Warn(L"无法更改当前用户的启动设置。");
-        SyncSettings();
-    }
+    if (id == 5) { ShowSettings(control); SwitchTab(2); }
+    if (id == 6 && !ShuffleNow(monitor))
+        Tray(NIM_MODIFY,L"没有其他可用的下载壁纸。");
+    if (id == 7 && !UndoShuffle(undoMonitor))
+        Tray(NIM_MODIFY,L"上一张壁纸已不可用。");
 }
 void Report() {
     wchar_t info[4096]{}, line[128];
     for (unsigned i=0; i<count; ++i) if (auto slot = FindSlot(screens[i])) {
         Statistics s = slot->renderer ? slot->renderer->Stats() : Statistics{};
         const wchar_t* state = manual ? L"paused" : locked ? L"locked" :
-            (off || suspended) ? L"sleep" : slot->covered ? L"covered" :
+            (off || suspended) ? L"sleep" : batteryBlocked ? L"battery" : slot->covered ? L"covered" :
             slot->playing ? L"playing" : global ? L"global-pause" : L"waiting";
         StringCchPrintfW(line,ARRAYSIZE(line),L"monitor=%u state=%ls frames=%llu dropped=%llu seconds=%.3f\r\n",
                          i+1,state,s.frames,s.dropped,s.seconds);
@@ -574,35 +858,64 @@ LRESULT CALLBACK Control(HWND w, UINT msg, WPARAM a, LPARAM b) {
     case WM_WTSSESSION_CHANGE:
         if (a == WTS_SESSION_LOCK || a == WTS_CONSOLE_DISCONNECT || a == WTS_REMOTE_DISCONNECT) locked = true;
         else if (a == WTS_SESSION_UNLOCK || a == WTS_CONSOLE_CONNECT || a == WTS_REMOTE_CONNECT) locked = false;
+        if (!locked) CheckDaily(true);
         Refresh();
         return 0;
-    case WM_POWERBROADCAST:
+    case WM_POWERBROADCAST: {
+        const bool wasBlocked=batteryBlocked;
         if (a == PBT_APMSUSPEND) suspended = true;
-        else if (a == PBT_APMRESUMEAUTOMATIC || a == PBT_APMRESUMESUSPEND) suspended = false;
-        else if (a == PBT_POWERSETTINGCHANGE && b) {
+        else if (a == PBT_APMRESUMEAUTOMATIC || a == PBT_APMRESUMESUSPEND) {
+            suspended=false;
+            ReadPowerSource();
+        } else if (a==PBT_APMPOWERSTATUSCHANGE) {
+            // Fallback for systems where dedicated AC/DC notification failed.
+            if (!pauseOnBattery || powerSource) return TRUE;
+            ReadPowerSource();
+            if (wasBlocked==batteryBlocked) return TRUE;
+        } else if (a == PBT_POWERSETTINGCHANGE && b) {
             auto change = reinterpret_cast<POWERBROADCAST_SETTING*>(b);
-            if (change->PowerSetting == GUID_SESSION_DISPLAY_STATUS && change->DataLength == sizeof(DWORD))
-                off = !change->Data[0];
+            if (change->DataLength!=sizeof(DWORD)) return TRUE;
+            DWORD value;
+            CopyMemory(&value,change->Data,sizeof(value));
+            if (change->PowerSetting==GUID_SESSION_DISPLAY_STATUS) off=!value;
+            else if (change->PowerSetting==GUID_ACDC_POWER_SOURCE) {
+                if (!pauseOnBattery || value>PoHot) return TRUE;
+                batteryBlocked=value==PoDc;
+                if (wasBlocked==batteryBlocked) return TRUE;
+            } else return TRUE;
         }
+        if (wasBlocked!=batteryBlocked) {
+            if (watching) Tray(NIM_MODIFY);
+            SyncPlayback();
+        }
+        if (!off && !suspended) CheckDaily(true);
         Refresh();
         return TRUE;
+    }
+    case WM_TIMECHANGE:
+        CheckDaily(true);
+        return 0;
     case WM_DISPLAYCHANGE:
+        previous.Clear();
+        [[fallthrough]];
     case WM_SETTINGCHANGE:
     case retry:
         SetTimer(w,retryTimer,400,nullptr);
         return 0;
     case WM_TIMER:
         KillTimer(w,a);
+        if (a == dailyTimer) CheckDaily(true);
         if (a == refreshTimer) { pending = false; Refresh(); }
         if (a == retryTimer) {
-            if (busy) SetTimer(w,retryTimer,400,nullptr);
-            else Refresh(true);
+            if (busy || choosing) SetTimer(w,retryTimer,400,nullptr);
+            else { Refresh(true); CheckDaily(true); }
         }
         return 0;
     case failure:
         for (auto& slot : slots) if (slot.window && slot.window == reinterpret_cast<HWND>(b)) {
             Failed(slot,(HRESULT)a);
             UpdateInput();
+            TrackCoverage(Any());
             break;
         }
         return 0;
@@ -692,9 +1005,18 @@ int Run(Request& r) {
     control = CreateWindowExW(WS_EX_TOOLWINDOW,controlClass,L"",WS_POPUP,0,0,0,0,
                               nullptr,nullptr,instance,nullptr);
     if (!control) return 1;
+    LoadBatteryPolicy();
     EnumDisplayMonitors(nullptr,nullptr,Collect,0);
+    schedule=daily::Read();
+    if (DailyEnabled()) {
+        Watch();
+        if (!ArmDaily()) Tray(NIM_MODIFY,L"无法设置每日随机计时器。");
+    }
     if (r.action==Action::Restore) RestoreDesktop();
-    else if (!Dispatch(r)) return 1;
+    else {
+        if (!Dispatch(r)) return 1;
+        CheckDaily(false);
+    }
     MSG msg{};
     while (GetMessageW(&msg,nullptr,0,0) > 0) {
         if (FilterSettings(&msg)) continue;
@@ -702,9 +1024,11 @@ int Run(Request& r) {
         DispatchMessageW(&msg);
     }
     shuttingDown = true;
+    KillTimer(control,dailyTimer);
     CloseSettings();
-    for (auto hook : hooks) if (hook) UnhookWinEvent(hook);
+    TrackCoverage(false);
     if (power) UnregisterPowerSettingNotification(power);
+    ConfigureBattery(false);
     if (watching) {
         WTSUnRegisterSessionNotification(control);
         Tray(NIM_DELETE);
