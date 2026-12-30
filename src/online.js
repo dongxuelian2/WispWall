@@ -2,10 +2,16 @@
 const $ = id => document.getElementById(id);
 const send = data => window.chrome.webview.postMessage(data);
 const pending = new Map();
+// One query page, shared by the media filters. Retain parsed cards or an
+// outstanding promise, never the fetched HTML or a failed request.
+const pageLists = new Map();
 const modal = $('preview'), clip = $('clip'), apply = $('apply'), statusLine = $('status');
 let seq=0, revision=0, generation=0, channel='all', category='all', query='', page=1;
 let selected=null, saving=false, full=null, applied=false, inactive=false, resumeClip=false;
 let results=[], more=[], waiting=0, failures=[], publishTimer=0;
+// Some search endpoints repeat page one past the end of their results.
+// Track only confirmed ends, so a temporary failure never excludes a site.
+let lastPages={};
 const types={all:'全部',video:'动态',image:'静态'};
 const topics={all:'推荐',anime:'动漫',nature:'自然',landscape:'风景',games:'游戏',space:'太空',
   car:'汽车',fantasy:'奇幻',rain:'雨天',night:'夜景',cyberpunk:'赛博朋克',pixel:'像素',abstract:'抽象',
@@ -46,7 +52,7 @@ function remember() {
   if (!inactive || pending.size || waiting || saving) return;
   send('restore\t' + JSON.stringify({
     channel, category, query, draft:$('query').value, page,
-    results, more, scroll:$('scroll').scrollTop, selected, resumeClip, success:applied
+    results, more, lastPages, scroll:$('scroll').scrollTop, selected, resumeClip, success:applied
   }));
 }
 function restore(json) {
@@ -54,11 +60,16 @@ function restore(json) {
   const state=JSON.parse(json);
   channel=state.channel;
   category=state.category;
+  lastPages=state.lastPages || {};
   query=state.query;
   $('query').value=state.draft;
   if (!state.results.length) {load(state.page);return;}
   startPage(state.page);
   more=state.more;
+  for (const p of providers) {
+    const items=state.results.filter(item=>item.source===p.name);
+    if (items.length) pageLists.set(p.name,Promise.resolve({items,hasNext:more.includes(p.name)}));
+  }
   render(state.results);
   $('scroll').scrollTop=state.scroll;
   if (state.selected) inspect(state.selected,state);
@@ -199,7 +210,7 @@ $('channels').append(...Object.entries(types).map(([key,label])=>{
   btn.onclick=()=>{
     if(key===channel) return;
     channel=key;
-    load(1);
+    load(1,page===1);
   };
   return btn;
 }));
@@ -257,24 +268,35 @@ function tile(item) {
   return entry;
 }
 
-function startPage(number) {
-  abort('list');
+function startPage(number,reuse=false) {
+  if(!reuse) {
+    pageLists.clear();
+    abort('list');
+  }
   clearTimeout(publishTimer);
   publishTimer=0;
   failures=[];
-  results=[];
   more=[];
   page=number;
   tabs();
   thumbnails.disconnect();
-  $('grid').replaceChildren();
   $('scroll').scrollTop=0;
   $('message').hidden=false;
   $('hint').textContent='正在加载…';
+  $('hint').title=$('count').title='';
   $('count').textContent='';
   $('prev').disabled=page<=1;
   $('next').disabled=$('retry').hidden=true;
   $('page').textContent='第 '+page+' 页';
+  const kept=reuse ? results.filter(item=>channel==='all' || channel===item.kind) : [];
+  if(kept.length) {
+    // Retain matching thumbnail nodes even if another source is still pending.
+    render(kept);
+    syncThumbnails();
+  } else {
+    results=[];
+    $('grid').replaceChildren();
+  }
 }
 function render(items) {
   // Reuse existing cards so finishing a slower request does not reset focus,
@@ -305,10 +327,24 @@ function interleave(groups) {
   }
   return mixed;
 }
-function load(number) {
+function listFor(p,number) {
+  if(pageLists.has(p.name)) return pageLists.get(p.name);
+  const native=Object.hasOwn(p.categories,category);
+  const keyword=query || (native?'':category==='pixel'?'pixel art':category);
+  const task=p.list(native?category:'all',keyword,number).then(rows=>({
+    items:rows.map(item=>({...item,source:p.name,kind:p.kind})),
+    hasNext:rows.hasNext
+  }));
+  pageLists.set(p.name,task);
+  task.catch(()=>{if(pageLists.get(p.name)===task) pageLists.delete(p.name);});
+  return task;
+}
+function load(number,reuse=false) {
   const turn=++generation;
-  startPage(number);
-  const active=providers.filter(p=>channel==='all' || channel===p.kind);
+  startPage(number,reuse);
+  if (number===1) lastPages={};
+  const active=providers.filter(p=>(channel==='all' || channel===p.kind) &&
+                                  number<=(lastPages[p.name] ?? Infinity));
   const groups=active.map(()=>[]);
   groups.push(spaceItems());
   waiting=active.length;
@@ -328,20 +364,27 @@ function load(number) {
     }
     if(items.length) render(items);
     else if(!waiting) {
-      $('hint').textContent=failures.length?failures.join(' · '):'没有找到匹配的壁纸';
+      const hint=$('hint');
+      hint.title=failures.join('\n');
+      if(failures.length && failures.length===active.length)
+        hint.textContent='暂时无法加载壁纸，请稍后重试。';
+      else if(failures.length)
+        hint.textContent='可用站点中未找到匹配的壁纸，部分站点暂时无法访问。';
+      else hint.textContent='没有找到匹配的壁纸';
       $('retry').hidden=false;
     }
     remember();
   }
+  if (!active.length) {publish();return;}
   active.forEach(async (p,index)=>{
     try {
-      const native=Object.hasOwn(p.categories,category);
-      const keyword=query || (native?'':category==='pixel'?'pixel art':category);
-      const list=p.list(native?category:'all',keyword,number);
-      const rows=await list;
+      const rows=await listFor(p,number);
       if(turn!==generation) return;
-      groups[index]=rows.map(item=>({...item,source:p.name,kind:p.kind}));
-      if(rows.hasNext) more.push(p.name);
+      groups[index]=rows.items;
+      if(rows.hasNext) {
+        more.push(p.name);
+        delete lastPages[p.name];
+      } else lastPages[p.name]=number;
     } catch(e) {
       if(turn===generation) failures.push(p.name+' · '+e.message);
     } finally {
@@ -349,7 +392,7 @@ function load(number) {
         --waiting;
         if(!waiting) {clearTimeout(publishTimer);publish();}
         else if(!publishTimer) publishTimer=setTimeout(publish,300);
-      }
+      } else if(inactive) remember(); // A hidden source may be the final outstanding request.
     }
   });
   // Show immediately usable matches even if all remote lists time out.
@@ -497,7 +540,9 @@ $('search').onsubmit = e => {
     }
     return;
   }
-  query=input.slice(0,80);
+  const term=input.slice(0,80);
+  if(waiting && page===1 && category==='all' && query===term) return;
+  query=term;
   category = 'all';
   load(1);
 };

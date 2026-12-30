@@ -5,6 +5,7 @@
 #include <shlwapi.h>
 #include <roapi.h>
 #include <strsafe.h>
+#include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <new>
@@ -14,9 +15,34 @@ namespace {
 constexpr DWORD maxText = 3 * 1024 * 1024;
 constexpr DWORD maxFile = 1024 * 1024 * 1024;
 
+// Read short responses into the existing transfer buffer. Grow only when a
+// subsequent byte arrives: Content-Length may be absent or describe gzip data.
+struct ResponseBody {
+    char block[65536];
+    char* bytes=block;
+    DWORD capacity=sizeof(block);
+    ResponseBody()=default;
+    ResponseBody(const ResponseBody&)=delete;
+    ResponseBody& operator=(const ResponseBody&)=delete;
+    ~ResponseBody() { if (bytes!=block) std::free(bytes); }
+
+    bool Grow() {
+        if (capacity>=maxText) return false;
+        DWORD next=capacity*2;
+        if (next>maxText) next=maxText;
+        const bool local=bytes==block;
+        auto p=static_cast<char*>(std::realloc(local ? nullptr : bytes,next));
+        if (!p) return false;
+        if (local) memcpy(p,block,sizeof(block));
+        bytes=p;
+        capacity=next;
+        return true;
+    }
+};
+
 // No WinHTTP import or background service in the offline playback path.
 #define WINHTTP_CALLS(X) X(Open) X(Connect) X(OpenRequest) X(SetTimeouts) X(SetOption) \
-    X(SendRequest) X(ReceiveResponse) X(QueryHeaders) X(ReadData) X(CloseHandle)
+    X(SendRequest) X(ReceiveResponse) X(QueryHeaders) X(QueryOption) X(ReadData) X(CloseHandle)
 struct Http {
 #define FIELD(name) decltype(&WinHttp##name) name = nullptr;
     WINHTTP_CALLS(FIELD)
@@ -49,6 +75,27 @@ struct Handle {
     ~Handle() { if (handle) Network().CloseHandle(handle); }
     operator HINTERNET() const { return handle; }
 };
+
+bool Transient(DWORD code) {
+    return code==ERROR_WINHTTP_CANNOT_CONNECT || code==ERROR_WINHTTP_CONNECTION_ERROR ||
+           code==ERROR_WINHTTP_RESEND_REQUEST;
+}
+const wchar_t* ConnectionFailure(DWORD code) {
+    // WinHTTP maps several socket errors to 12029. Read the thread's last
+    // socket error before closing any handles. Never log search terms or IPs.
+    DWORD cause=0,n=sizeof(cause);
+    if (Transient(code) && Network().QueryOption(nullptr,WINHTTP_OPTION_EXTENDED_ERROR,&cause,&n)) {
+        switch (cause) {
+        case WSAECONNREFUSED: return L"连接被拒绝";
+        case WSAECONNRESET: return L"连接被重置";
+        case WSAETIMEDOUT: return L"连接超时";
+        case WSAEHOSTUNREACH: case WSAENETUNREACH: return L"网络不可达";
+        }
+    }
+    if (code==ERROR_WINHTTP_TIMEOUT) return L"站点响应超时";
+    if (code==ERROR_WINHTTP_NAME_NOT_RESOLVED) return L"无法解析站点地址";
+    return L"暂时无法连接此站点";
+}
 
 constexpr auto spacePrefix=L"https://media.wallpaperengine.space/wallpapers/";
 bool SpaceVideo(const wchar_t* url) {
@@ -262,13 +309,30 @@ bool Job::Fetch() {
     }
     auto& net=Network();
     if (!net.loaded) return Fail(L"系统网络组件不可用。");
-    Handle session{net.Open(L"WispWall/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0)};
-    if (!session || !net.SetTimeouts(session,7000,10000,10000,20000))
-        return Fail(L"无法连接网络",GetLastError());
+    Handle session{};
     wchar_t current[4096];
     StringCchCopyW(current,4096,url);
 
-    for (int hop=0; hop<=4 && !cancelled; ++hop) {
+    int retryHop=-1;
+    for (int hop=0; hop<=4 && !cancelled;) {
+        if (!session || retryHop==hop) {
+            if (session) {
+                Sleep(250);
+                if (cancelled) return false;
+                net.CloseHandle(session);
+            }
+            session.handle=net.Open(L"WispWall/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0);
+            if (!session || !net.SetTimeouts(session,7000,10000,10000,20000))
+                return Fail(L"无法连接网络",GetLastError());
+#ifdef WINHTTP_OPTION_DISABLE_GLOBAL_POOLING
+            // WinHTTP can otherwise reuse a pooled connection across sessions.
+            // Isolate only the retry so healthy searches still use keep-alive.
+            if (retryHop>=0) {
+                BOOL isolate=TRUE;
+                net.SetOption(session,WINHTTP_OPTION_DISABLE_GLOBAL_POOLING,&isolate,sizeof(isolate));
+            }
+#endif
+        }
         wchar_t host[128];
         const wchar_t* resource;
         if (!Split(current,host,resource) || (SpaceVideo(url) && !SpaceVideo(current)))
@@ -283,8 +347,18 @@ bool Job::Fetch() {
             DWORD decode=WINHTTP_DECOMPRESSION_FLAG_GZIP|WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
             net.SetOption(req,WINHTTP_OPTION_DECOMPRESSION,&decode,sizeof(decode));
         }
-        if (!net.SendRequest(req,nullptr,0,nullptr,0,0,0) || !net.ReceiveResponse(req,nullptr))
-            return Fail(L"网络连接失败，请检查代理或稍后再试",GetLastError());
+        if (cancelled) return false;
+        if (!net.SendRequest(req,nullptr,0,nullptr,0,0,0) || !net.ReceiveResponse(req,nullptr)) {
+            DWORD code=GetLastError();
+            // A transient connection failure can affect just one search host.
+            // Use a fresh session once, before any response body has been read.
+            // Keep the system proxy and the same redirect budget.
+            if (!download && retryHop<0 && !cancelled && Transient(code)) {
+                retryHop=hop;
+                continue;
+            }
+            return Fail(ConnectionFailure(code),code);
+        }
         DWORD status=0,n=sizeof(status);
         if (!net.QueryHeaders(req,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,nullptr,&status,&n,nullptr))
             return Fail(L"站点响应无效。");
@@ -297,6 +371,7 @@ bool Job::Fetch() {
                 if (FAILED(StringCchPrintfW(current,4096,L"https://%ls%ls",host,location)))
                     return Fail(L"下载地址过长。");
             } else StringCchCopyW(current,4096,location);
+            ++hop;
             continue;
         }
         if (status!=200) return Fail(status==429 ? L"站点限流，请稍后再试或换一个来源" :
@@ -307,16 +382,21 @@ bool Job::Fetch() {
             && length>(download ? maxFile : maxText)) return Fail(L"资源超出大小限制。");
         InterlockedExchange(&total,static_cast<LONG>(length));
 
-        struct Buffer {
-            char* bytes;
-            ~Buffer() { delete[] bytes; }
-        } body{download ? nullptr : new(std::nothrow) char[maxText]};
-        if (!download && !body.bytes) return Fail(L"内存不足。");
-        char buffer[65536];
+        ResponseBody body;
         DWORD used=0;
         ULONGLONG next=0;
         while (!cancelled) {
-            if (!net.ReadData(req,buffer,sizeof(buffer),&n)) return Fail(L"网络连接中断",GetLastError());
+            char extra;
+            char* buffer=body.block;
+            DWORD room=sizeof(body.block);
+            if (!download) {
+                // At a full buffer, probe for EOF before allocating or
+                // rejecting a response exactly at the decompressed limit.
+                DWORD available=body.capacity-used;
+                buffer=available ? body.bytes+used : &extra;
+                if (available<room) room=available ? available : 1;
+            }
+            if (!net.ReadData(req,buffer,room,&n)) return Fail(L"网络连接中断",GetLastError());
             if (!n) break;
             if (used+n>(download ? maxFile : maxText)) return Fail(L"资源超出大小限制。");
             if (download) {
@@ -328,7 +408,10 @@ bool Job::Fetch() {
                     PostMessageW(window,progress,token,0);
                     next=GetTickCount64()+150;
                 }
-            } else memcpy(body.bytes+used,buffer,n);
+            } else if (used==body.capacity) {
+                if (!body.Grow()) return Fail(L"内存不足。");
+                body.bytes[used]=extra;
+            }
             used+=n;
         }
         if (cancelled) return false;
