@@ -40,7 +40,9 @@ static int Run(HWND w) {
     hr = active.SetPlaying(true);
     if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) return 77;
     if (FAILED(hr)) { std::printf("Start: 0x%08lx\n", DWORD(hr)); return 4; }
-    for (int i = 0; i < 150 && !HasTitle(state, L"ready"); ++i)
+    // Page script can update the title one message pump before the host
+    // receives NavigationCompleted. Require both signals before sending input.
+    for (int i = 0; i < 150 && (!state->loaded || !HasTitle(state, L"ready")); ++i)
         if (!Pump(w, 100)) return 5;
     if (!HasTitle(state, L"ready") || !state->loaded) return 6;
     active.Mouse(WM_MOUSEMOVE, 0, {32, 32});

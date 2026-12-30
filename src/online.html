@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8">
+<meta name="referrer" content="no-referrer">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-wisp'; img-src https://th.wallhaven.cc https://w.wallhaven.cc https://motionbgs.com https://media.wallpaperengine.space https://www.desktophut.com https://media.desktophut.com; media-src https://motionbgs.com https://media.wallpaperengine.space https://media.desktophut.com https://www.desktophut.com; form-action 'none'; base-uri 'none'">
+<title>在线壁纸</title>
+<style>
+:root{font:14px 'Segoe UI','Microsoft YaHei UI',sans-serif;color:#182437;--accent:#4845c9;--line:#dee3ef;--muted:#66748b;--tint:#e9eaff;--bg:#f5f6fa}
+*{box-sizing:border-box}
+body,h2,p{margin:0}
+body{background:var(--bg);overflow:hidden}
+button,input{font:inherit;color:inherit}
+button{display:flex;align-items:center;justify-content:center;gap:7px;border-radius:8px;border:1px solid transparent;background:transparent;cursor:pointer;min-height:34px;padding:6px 12px;white-space:nowrap;transition:background-color .14s,color .14s}
+button:disabled{opacity:.46;cursor:default}
+button:not(:disabled):hover{background:var(--tint);color:var(--accent)}
+:focus-visible{outline:2px solid #635bdf;outline-offset:1px}
+svg{height:18px;width:18px;flex-shrink:0;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7;fill:none}
+main{height:100vh;display:flex;flex-direction:column}
+header{padding:15px 24px 9px;flex:none}
+.row,footer,form,#sources,#categories{display:flex;align-items:center;gap:10px}
+#sources{gap:3px;padding:3px;border-radius:11px;background:#e8ebf3}
+#channels{display:contents}
+#sources button{font-weight:600;color:#43516b;padding:6px 10px}
+#sources button:hover{color:var(--accent)}
+#channels button[aria-pressed=true]{color:var(--accent);background:white;box-shadow:0 1px 4px #26345416}
+h2{font-size:18px;line-height:1.4;font-weight:650}
+form{margin-left:auto;min-width:0;background:white;padding-left:11px;border:1px solid var(--line);border-radius:10px;color:var(--muted);gap:6px}
+form:focus-within{border-color:var(--accent)}
+input{min-width:60px;width:clamp(160px,26vw,460px);border:none;color:#192545}
+input:focus-visible{outline:none}
+form button{color:var(--accent);font-weight:600}
+#reload{padding:8px;color:#475674}
+#categories{gap:3px;min-height:29px;margin-top:11px}
+#categories>*{flex:none}
+#categories button{border-radius:24px;padding:4px 10px;min-height:29px;color:#445472;font-size:13px}
+#categories button[aria-pressed=true]{background:var(--accent);color:white}
+#scroll{overflow:auto;flex:1;min-height:0;padding:6px 16px 18px 24px;scrollbar-gutter:stable;scrollbar-width:thin}
+#grid{--min-card:clamp(214px,15vw,320px);display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--min-card)),1fr));gap:15px 14px}
+.entry{position:relative;min-width:0;container-type:inline-size}
+.tile{display:block;width:100%;border:1px solid var(--line);text-align:left;padding:0;border-radius:12px;overflow:hidden;background:white;box-shadow:0 2px 4px #17254505;transition:transform .15s,border-color .15s,box-shadow .15s}
+.entry:hover .tile,.entry:focus-within .tile{border-color:#9494f8;background:white;transform:translateY(-2px);box-shadow:0 5px 12px #34326712}
+.quick{position:absolute;top:7px;right:9px;min-height:30px;padding:5px 9px;gap:5px;background:var(--accent);border-color:#ffffff55;color:white;font-size:12px;font-weight:600;box-shadow:0 2px 6px #08082744;visibility:hidden;opacity:0;transition:opacity .14s,visibility 0s}
+.quick svg{width:15px;height:15px}
+.entry:hover .quick{visibility:visible;opacity:1;transition-delay:.12s}
+.entry:focus-within .quick{visibility:visible;opacity:1;transition-delay:0s}
+.quick:not(:disabled):hover{background:#3432ad;color:white}
+.art{position:relative;display:block;aspect-ratio:16/9;background:#e4e8f1;overflow:hidden}
+.art small{position:absolute;left:9px;top:9px;border-radius:5px;font-size:10px;padding:3px 6px;color:white;background:#0f1625ac;opacity:0;transition:opacity .14s}
+.entry:is(:hover,:focus-within) .art small{opacity:1;max-width:calc(100% - 138px);overflow:hidden;text-overflow:ellipsis}
+#categories select{font:inherit;font-size:13px;width:88px;border:0;padding:5px;color:#445472;background:transparent;cursor:pointer}
+#categories select.active{color:var(--accent);background:var(--tint);border-radius:16px;font-weight:600}
+.art img,.art video{display:block;height:100%;width:100%;object-fit:cover;animation:fade-in .16s}
+.art b,.art i{position:absolute;background:#15172cbf;color:white;border-radius:6px;bottom:9px}
+.art b{font-size:11px;font-weight:550;left:10px;padding:3px 6px;max-width:calc(100% - 20px);overflow:hidden;text-overflow:ellipsis}
+.art:has(i) b{max-width:calc(100% - 52px)}
+.art i{width:26px;height:26px;border-radius:50%;right:10px;display:grid;place-items:center}
+.art svg{width:14px;height:14px;fill:white;stroke-width:1.2px}
+.tile strong{font-size:14px;display:block;overflow:hidden;text-overflow:ellipsis;font-weight:600;padding:11px 13px}
+footer{flex:none;padding:9px 24px;border-top:1px solid var(--line);background:white;gap:6px;font-size:13px}
+#count{color:var(--muted);margin-right:auto;white-space:nowrap}
+#folder{color:#455572;padding:6px 10px;margin-right:10px}
+#prev,#next{border-color:var(--line)}
+#page{min-width:54px;text-align:center;color:#384660;white-space:nowrap}
+#message{text-align:center;color:var(--muted);padding:12vh 12px}
+#retry{margin:16px auto;background:white;border-color:var(--line)}
+dialog{border:0;border-radius:15px;box-shadow:0 15px 80px #0f152440;width:clamp(min(460px,94vw),calc((100vh - 170px)*16/9),92vw);padding:0;overflow:auto;max-height:calc(100vh - 24px);color:inherit}
+dialog[open]{display:flex;flex-direction:column;animation:fade-in .16s}
+@keyframes fade-in{from{opacity:0}to{opacity:1}}
+dialog::backdrop{background:#0e1633b8}
+#stage{background:#0a0e18;aspect-ratio:16/9;position:relative;min-height:120px;min-width:0;width:100%}
+#stage video,#stage img{width:100%;height:100%;object-fit:contain;position:absolute;inset:0}
+#stage button{position:absolute;top:12px;right:12px;background:#111b2acc;color:white;width:34px;height:34px;padding:0;border-radius:50%}
+#stage button:hover{background:var(--accent)}
+#details{padding:15px 20px;flex:none}
+#details .row:last-child{margin-top:14px}
+#title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#info{color:var(--muted);font-size:13px;margin-top:6px}
+#source{margin-left:auto;color:var(--accent)}
+#status{font-size:13px;color:#566481;overflow-wrap:anywhere;flex:1;min-width:0;max-height:4.2em;overflow-y:auto}
+#apply{color:white;background:var(--accent);padding:10px 19px;min-width:134px;font-weight:600}
+#apply:hover{background:#3432ad}
+#cancel{border:1px solid var(--line)}
+progress{width:100%;accent-color:var(--accent);height:6px;display:block;margin-top:13px}
+[hidden]{display:none!important}
+
+@media(max-width:960px){
+ header,footer{padding:11px 17px}
+ #scroll{padding:6px 10px 14px 17px}
+ #grid{--min-card:184px;gap:12px}
+ #sources button{padding:6px 8px;font-size:13px}
+ #categories{margin-top:8px}
+}
+@media(max-width:835px){
+ #sources svg{display:none}
+}
+@media(max-height:520px){
+ header{padding:9px 17px 5px}
+ footer{padding:6px 17px}
+ #categories{margin-top:6px}
+ #grid{--min-card:clamp(165px,18vw,214px);gap:12px}
+ .tile strong{padding:8px 11px;font-size:13px}
+ dialog{width:clamp(min(440px,94vw),calc((100vh - 140px)*16/9),94vw);max-height:calc(100vh - 18px)}
+ #details{padding:10px 15px}
+ #details .row:last-child{margin-top:8px}
+ #apply{min-width:120px;padding:7px 14px}
+ #info{margin-top:3px}
+ #title{font-size:16px}
+ progress{margin-top:7px}
+}
+@container (max-width:230px){
+ .entry:is(:hover,:focus-within) .art small{top:auto;bottom:9px;max-width:calc(100% - 51px)}
+ .entry:is(:hover,:focus-within) .art b{display:none}
+}
+@media(max-width:740px){
+ #count{display:none}
+ #folder{margin-right:auto}
+ form{width:100%}
+ input{width:100%}
+ #categories button{padding:4px 7px}
+ footer{gap:4px}
+}
+@media(max-width:630px){
+ header .row{flex-wrap:wrap;gap:4px}
+ #sources{width:100%;flex-wrap:wrap}
+ #sources button{flex:auto}
+ form{flex:1}
+ #grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+@media(prefers-reduced-motion:reduce){button,.tile,.quick{transition:none}.entry:hover .tile,.entry:focus-within .tile{transform:none}dialog[open],.art img{animation:none}}
+</style></head>
+<body>
+<main>
+<header>
+<div class="row">
+<div id="sources" role="group" aria-label="壁纸类型">
+<div id="channels"></div>
+</div>
+<form id="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m16 16 5 5"/></svg>
+<input id="query" type="search" placeholder="搜索壁纸或粘贴链接" maxlength="512" aria-label="搜索壁纸或粘贴链接">
+<button>搜索</button>
+</form>
+<button id="reload" title="刷新" aria-label="刷新"><svg viewBox="0 0 24 24"><path d="M19 9a8 8 0 1 0 .4 5M19 3v6h-6"/></svg></button>
+</div>
+<div id="categories" role="group" aria-label="壁纸分类"></div>
+</header>
+<section id="scroll">
+<div id="grid"></div>
+<div id="message"><p id="hint" role="status">正在连接壁纸站点…</p><button id="retry" hidden>重新加载</button></div>
+</section>
+<footer>
+<span id="count"></span>
+<button id="folder"><svg viewBox="0 0 24 24"><path d="M3 5h7l2 2h9v12H3zM3 10h18"/></svg>下载目录</button>
+<button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button>
+</footer>
+</main>
+<dialog id="preview" aria-labelledby="title">
+<div id="stage">
+<img id="still" alt="壁纸预览">
+<video id="clip" loop muted controls playsinline disablepictureinpicture controlslist="nodownload noremoteplayback nofullscreen" hidden></video>
+<button id="close" aria-label="关闭预览" title="关闭预览 (Esc)"><svg viewBox="0 0 24 24"><path d="M5 5l14 14 M5 19 19 5"/></svg></button>
+</div>
+<div id="details">
+<div class="row">
+<div style="min-width:0"><h2 id="title"></h2><p id="info"></p></div>
+<button id="source">查看原站 ↗</button>
+</div>
+<progress id="meter" hidden></progress>
+<div class="row">
+<div id="status" role="status"></div>
+<button id="cancel" hidden>取消下载</button>
+<button id="apply" disabled>下载并应用</button>
+</div>
+</div>
+</dialog>
+<script nonce="wisp">
+'use strict';

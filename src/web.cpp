@@ -3,7 +3,7 @@
 #ifndef WISPWALL_WEB
 Renderer* CreateWeb() { return nullptr; }
 #else
-#include <WebView2.h>
+#include "web_loader.h"
 #include <dcomp.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -15,30 +15,6 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 #define WEB_TRY(call) do { HRESULT result_ = (call); if (FAILED(result_)) return result_; } while (0)
-
-using CreateEnvironment = decltype(&CreateCoreWebView2EnvironmentWithOptions);
-
-CreateEnvironment Loader() {
-#ifdef _MSC_VER
-    return CreateCoreWebView2EnvironmentWithOptions;
-#else
-    // Keep the loader mapped for pending asynchronous completions. Never
-    // search PATH, the working directory, or the wallpaper's own directory.
-    static CreateEnvironment create;
-    if (!create) {
-        wchar_t path[MAX_PATH];
-        DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        if (!n || n >= MAX_PATH || !PathRemoveFileSpecW(path) ||
-            !PathAppendW(path, L"WebView2Loader.dll")) return nullptr;
-        HMODULE dll = LoadLibraryExW(path, nullptr,
-            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (dll) create = reinterpret_cast<CreateEnvironment>(
-            GetProcAddress(dll, "CreateCoreWebView2EnvironmentWithOptions"));
-        if (dll && !create) FreeLibrary(dll);
-    }
-    return create;
-#endif
-}
 
 // WebView2 retains its callbacks asynchronously. Session outlives the host
 // renderer when a wallpaper is switched while the browser is starting.
@@ -127,7 +103,7 @@ struct Session final :
     }
 
     HRESULT Start() {
-        auto create = Loader();
+        auto create = WebLoader();
         if (!create) return HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
         wchar_t data[MAX_PATH];
         WEB_TRY(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, data));
