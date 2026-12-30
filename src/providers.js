@@ -7,6 +7,7 @@ const providers = (() => {
                   space:'太空', car:'汽车', fantasy:'奇幻'};
   const terms = new Map([
     ['伊蕾娜','elaina'], ['伊雷娜','elaina'], ['魔女之旅','wandering witch'],
+    ['命运冠位指定','fgo'], ['命运/冠位指定','fgo'],
     ['魔女之旅 伊蕾娜','elaina'], ['原神','genshin impact'], ['星空','starry sky'],
     ['海洋','ocean'], ['森林','forest'], ['城市','city'], ['夜景','night'],
     ['赛博朋克','cyberpunk'], ['雨天','rain'], ['像素','pixel art'],
@@ -41,7 +42,10 @@ const providers = (() => {
     name:'MotionBGs', kind:'video',
     categories:{...common, rain:'雨天', night:'夜景', cyberpunk:'赛博朋克', '4k':'4K'},
     async list(category='all', query='', page=1) {
-      const q = queryText(query);
+      // This index treats the slash in the title literally and has no FGO
+      // abbreviation. DesktopHut, in contrast, indexes the abbreviation.
+      const term = queryText(query);
+      const q = /^(?:fgo|fate[\s/-]+grand[\s-]+order)$/i.test(term) ? 'fate/grand order' : term;
       const base = category === 'all' ? '/' : category === '4k' ? '/4k/' : '/tag:' + category + '/';
       const tag = q && page > 1 && lastSearch === q && lastTag;
       const path = q && !tag

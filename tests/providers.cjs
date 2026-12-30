@@ -25,6 +25,13 @@ async function motionBGs() {
   assert(list.hasNext);
   await motion.list('all', '夜景', 2);
   assert.equal(request, 'https://motionbgs.com/tag:night/2/');
+  response=card;
+  for (const term of ['fgo', ' FGO ', 'Fate Grand Order', '命运冠位指定']) {
+    await motion.list('all', term);
+    assert.equal(request,'https://motionbgs.com/search?q=fate%2Fgrand%20order');
+  }
+  await motion.list('all', 'fgo', 2);
+  assert.equal(request, 'https://motionbgs.com/search?q=fate%2Fgrand%20order&page=2');
   response = '<source src=/media/23/moon.960x540.mp4 type=video/mp4>' +
     '<a href=/dl/hd/23>1920x1080 mp4 file</a>' +
     '<a href="/dl/4k/23" rel=nofollow>Wallpaper (8Mb)<div>3840x2160 mp4 file</div></a>';
@@ -68,6 +75,8 @@ async function desktopHut() {
   await assert.rejects(hut.detail(list[0]), /MP4/);
   await hut.list('all', '伊蕾娜');
   assert.equal(request, 'https://www.desktophut.com/search/elaina');
+  await hut.list('all', 'fgo');
+  assert.equal(request, 'https://www.desktophut.com/search/fgo');
 }
 
 async function wallhaven() {
@@ -92,8 +101,8 @@ async function wallhaven() {
 }
 
 async function catalog() {
-  // Test the combined feed against the real message protocol. Replace only
-  // the DOM render functions and use canned provider replies, never a network.
+  // Test the combined feed and card reconciliation with the real message
+  // protocol, a minimal DOM and canned provider replies, never a network.
   const js=fs.readFileSync(path.join(__dirname,'../src/online.js'),'utf8');
   const sent=[], elements={};
   let reply;
@@ -102,6 +111,15 @@ async function catalog() {
     setAttribute(){}, append(...children){this.children.push(...children);},
     prepend(...children){this.children.unshift(...children);},
     replaceChildren(...children){this.children=children;},
+    matches(){return false;},querySelectorAll(){return [];},paused:true,pause(){},
+    get firstElementChild(){return this.children[0];},
+    get nextElementSibling(){return this.parent.children[this.parent.children.indexOf(this)+1];},
+    remove(){if(this.parent) this.parent.children.splice(this.parent.children.indexOf(this),1);},
+    insertBefore(child,ref){
+      child.remove();
+      child.parent=this;
+      this.children.splice(ref?this.children.indexOf(ref):this.children.length,0,child);
+    },
     getBoundingClientRect(){return {width:48};}, offsetWidth:65, contains(){return false;}
   });
   const env=vm.createContext({
@@ -109,13 +127,13 @@ async function catalog() {
     ResizeObserver:class {observe(){}}, Option:class {constructor(label,value){this.label=label;this.value=value;}},
     getComputedStyle:()=>({columnGap:'6px',paddingLeft:'8px'}),
     window:{chrome:{webview:{postMessage:x=>sent.push(x),addEventListener:(_,fn)=>{reply=fn;}}}},
-    IntersectionObserver:class {disconnect(){}},
+    IntersectionObserver:class {disconnect(){} observe(){} takeRecords(){}},
     setTimeout,clearTimeout,URLSearchParams
   });
   const run=code=>vm.runInContext(code,env);
   run(source+'\n'+js);
   const beforeResize=sent.length;
-  run('render=items=>{results=items}; strip.clientWidth=420; tabs()');
+  run('strip.clientWidth=420; tabs()');
   assert(run('visibleTopics>0 && visibleTopics<chips.length && !extra.hidden'));
   run('strip.clientWidth=1500; fitTopics()');
   assert(run('visibleTopics===chips.length && extra.hidden'));
@@ -142,6 +160,138 @@ async function catalog() {
   assert.equal(run("interleave([[{url:'A'},{url:'C'}],[{url:'B'},{url:'A'}]]).map(x=>x.url).join('')"),'ABC');
   assert.equal(run("query='伊蕾娜';spaceItems()[0].meta"),'1080p · 预览版');
   assert.equal(run("channel='image';spaceItems().length"),0);
+
+  // A dropped connection to one provider must not blank working search
+  // results or turn a successful empty response into a global outage.
+  const match='<a href="/ishtar"><img src="/i/c/364x205/media/181/ishtar.jpg">'+
+    '<span class="ttl">Ishtar (Fate/Grand Order)</span></a>';
+  const failed='error\t网络连接失败 (12029)';
+  function search(q) {
+    elements.query.value=q;
+    run("channel='video'; $('search').onsubmit({preventDefault(){}})");
+    const requests=sent.slice(-2).map(s=>s.split('\t'));
+    assert(requests.every(([kind])=>kind==='get'));
+    return requests.map(([,id,url])=>({url,finish:data=>reply({data:id+'\t'+data})}));
+  }
+  let [first,second]=search('fgo');
+  assert.equal(first.url,'https://motionbgs.com/search?q=fate%2Fgrand%20order');
+  assert.equal(second.url,'https://www.desktophut.com/search/fgo');
+  second.finish(failed);
+  await settle();
+  assert.equal(run('waiting'),1);
+  assert.equal(elements.retry.hidden,true);
+  first.finish('ok\t'+match);
+  await settle();
+  assert.equal(run('results[0].title'),'Ishtar (Fate/Grand Order)');
+  assert.equal(run('waiting'),0);
+
+  [first,second]=search('fgo');
+  first.finish('ok\t'+match);
+  second.finish('ok\t<link rel="next">');
+  await settle();
+  const beforeNext=sent.length;
+  run("load(2)");
+  assert.equal(sent.length,beforeNext+1);
+  const [,nextId,nextUrl]=sent.at(-1).split('\t');
+  assert.equal(nextUrl,'https://www.desktophut.com/search/fgo?page=2');
+  reply({data:nextId+'\tok\t'});
+  await settle();
+  assert.equal(run('waiting+pending.size'),0);
+
+  [first,second]=search('unmatched');
+  first.finish('ok\t<h1>No Results Found</h1>');
+  second.finish(failed);
+  await settle();
+  assert.match(elements.hint.textContent,/未找到.*部分站点/);
+  assert.match(elements.hint.title,/DesktopHut.*12029/);
+  assert.equal(elements.retry.hidden,false);
+  [first,second]=search('offline');
+  first.finish(failed);
+  second.finish(failed);
+  await settle();
+  assert.match(elements.hint.textContent,/暂时无法加载/);
+  assert.equal(elements.retry.hidden,false);
+  const stale=search('fgo');
+  [first,second]=search('new query');
+  stale[0].finish('ok\t'+match);
+  stale[1].finish(failed);
+  first.finish('ok\t');
+  second.finish('ok\t');
+  await settle();
+  assert.equal(elements.hint.textContent,'没有找到匹配的壁纸');
+  assert.equal(elements.hint.title,'');
+  assert.equal(run('results.length+pending.size+failures.length'),0);
+
+  // Changing media type on page one shares the same source requests, even
+  // while they are in flight. Only three GETs, down from 9 GETs and 6 aborts.
+  const filter=type=>elements.channels.children.find(btn=>btn.dataset.type===type).onclick();
+  const beforeFilters=sent.length;
+  run("channel='all'; query=$('query').value='test'; load(1)");
+  const requests=sent.slice(beforeFilters).map(line=>line.split('\t'));
+  assert.equal(requests.length,3);
+  assert(requests.every(([kind])=>kind==='get'));
+  filter('video');
+  filter('image');
+  filter('all');
+  elements.search.onsubmit({preventDefault(){}});
+  assert.equal(sent.length,beforeFilters+3);
+  const hutMatch='<a href="/brook"><img src="https://www.desktophut.com/images/brook.webp">'+
+    '<span class="badge-res">2560x1440</span><h3 class="card-title">Brook Live Wallpaper</h3></a>';
+  for(const [i,text] of [match,hutMatch,response].entries()) reply({data:requests[i][1]+'\tok\t'+text});
+  await settle();
+  assert.equal(run('results.length'),3);
+  const firstCard=elements.grid.children[0];
+  filter('video');
+  await settle();
+  assert.equal(run("results.map(x=>x.source).join(',')"),'MotionBGs,DesktopHut');
+  assert.equal(elements.grid.children[0],firstCard);
+  assert.equal(elements.next.disabled,true);
+  filter('image');
+  await settle();
+  assert.equal(run('results[0].source'),'Wallhaven');
+  assert.equal(elements.next.disabled,false);
+  filter('all');
+  await settle();
+  assert.equal(elements.grid.children.length,3);
+  assert.equal(sent.length,beforeFilters+3);
+
+  // Restoring a hidden tab reuses its visible lists. A manual reload and
+  // a category change still replace the cache and cancel obsolete requests.
+  reply({data:'hide'});
+  const snapshot=sent.at(-1);
+  assert(snapshot.startsWith('restore\t'));
+  reply({data:'show'});
+  reply({data:snapshot});
+  const afterRestore=sent.length;
+  filter('video');
+  await settle();
+  assert.equal(sent.length,afterRestore);
+  assert.equal(elements.grid.children.length,2);
+  elements.reload.onclick();
+  assert.equal(sent.length,afterRestore+2);
+  run("selectTopic('nature')");
+  assert.equal(sent.slice(afterRestore).filter(line=>line.startsWith('abort\t')).length,2);
+  assert.equal(sent.length,afterRestore+6);
+  const [motionId,hutId]=sent.slice(-2).map(line=>line.split('\t')[1]);
+  reply({data:motionId+'\tok\t'+match});
+  reply({data:hutId+'\t'+failed});
+  await settle();
+  filter('all');
+  const missing=sent.slice(afterRestore+6).map(line=>line.split('\t'));
+  assert.equal(missing.length,2);
+  assert(missing[0][2].includes('desktophut.com/category/nature'));
+  assert(missing[1][2].includes('wallhaven.cc'));
+  filter('video');
+  reply({data:missing[0][1]+'\tok\t'+hutMatch});
+  await settle();
+  assert.equal(elements.grid.children.length,2);
+  assert.equal(run('waiting+failures.length'),0);
+  reply({data:'hide'});
+  assert(!sent.at(-1).startsWith('restore\t'));
+  reply({data:missing[1][1]+'\tok\t'+response});
+  await settle();
+  assert(sent.at(-1).startsWith('restore\t'));
+  assert.equal(JSON.parse(sent.at(-1).slice(8)).results.length,2);
 }
 
 (async () => {
