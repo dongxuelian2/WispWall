@@ -18,7 +18,7 @@ struct CardMotion {
     HDC buffer=nullptr,scratch=nullptr;
     HBITMAP frame=nullptr,card=nullptr,shadow=nullptr,raised=nullptr;
     Slide* slides=nullptr;
-    int capacity=0,shown=-1;
+    int capacity=0;
     bool enabled=false,ticking=false,committing=false,landing=false;
     double raisedAt=0,until=0,landAt=0,landTime=0,paintAt=0;
     Pose release{},target{};
@@ -35,11 +35,11 @@ struct CardMotion {
     static int Left() {return gridLeft>4 ? gridLeft-4 : 0;}
     static int Right() {return gridLeft+(columns-1)*strideX+cardW;}
     static int X(int column) {return Scale(gridLeft+column*strideX)-Scale(Left());}
-    static int Y(int row) {return Scale(gridTop+row*strideY)-Scale(headerHeight);}
+    static int Y(int row) {return CardTop(0)+row*RowStep()-Scale(gridTop);}
     static RECT Area() {
         int right=Right()+3;
         if(right>split) right=split;
-        return Box(Left(),headerHeight,right-Left(),gridBottom-headerHeight);
+        return Box(Left(),gridTop,right-Left(),gridBottom-gridTop);
     }
     // Midpoints follow the same pixel rounding as the native buttons. Keep
     // the current slot inside an 8 DIP margin to avoid jitter in the gaps.
@@ -88,17 +88,16 @@ struct CardMotion {
         auto old=SelectObject(scratch,image);
         RECT r=Box(0,0,cardW,cardH);
         Fill(scratch,r,paper);
-        CardFace(scratch,r,n,DragCover(n),chosen,false);
+        CardFace(scratch,r,n,chosen,false);
         SelectObject(scratch,old);
         return image;
     }
     bool Init() {
-        // Allocate only while dragging. A page can borrow one neighbouring
-        // item, and short libraries never need a full screen of snapshots.
-        int slots=(filtered<pageSize?filtered:pageSize)+1;
-        slides=new(std::nothrow) Slide[slots];
+        // Allow a neighbouring item to slide into the viewport.
+        int count=std::min(filtered,slots)+1;
+        slides=new(std::nothrow) Slide[count];
         if(!slides) return false;
-        capacity=slots;
+        capacity=count;
         RECT area=Area();
         HDC dc=GetDC(dialog);
         if(!dc) return false;
@@ -126,27 +125,17 @@ struct CardMotion {
         return true;
     }
     void TrackSlot(int slot) {
-        if(slot<0 || slot>=pageSize) return;
+        if(slot<0 || slot>=slots) return;
         int x=X(slot%columns),y=Y(slot/columns);
         RECT r{x,y,x+Scale(cardW),y+Scale(cardH)};
         InflateRect(&r,Scale(strideX-cardW),Scale(strideY-cardH));
         UnionRect(&shifting,&shifting,&r);
     }
     void Arrange(double now) {
-        int first=drag.previewPage*pageSize;
-        // Every item moves at most one slot. Keep its identity, independent of
-        // the target slot, so rapid changes can resume from the in-flight pose.
-        if(shown!=first) {
-            shifting={};
-            for(int i=0;i<capacity;++i) {
-                auto& s=slides[i];
-                if(s.face) DeleteObject(s.face);
-                s={};
-            }
-            shown=first;
-        }
+        // Absolute positions let a slide keep moving as its row scrolls.
+        int first=First();
         for(int i=0;i<capacity;++i) slides[i].visible=false;
-        for(int c=0;c<pageSize;++c) {
+        for(int c=0;c<slots;++c) {
             int n=PreviewIndex(c);
             if(n<0 || n==drag.from) continue;
             Slide& s=slides[n%capacity];
@@ -154,17 +143,17 @@ struct CardMotion {
                 if(s.face) DeleteObject(s.face);
                 s={};
                 s.source=n;
-                s.goal=n-first;
+                s.goal=n;
                 s.origin=s.goal;
                 s.face=Snapshot(n,false);
             }
             s.visible=true;
-            if(s.goal==c) continue;
-            TrackSlot(s.goal);
+            if(s.goal==first+c) continue;
+            TrackSlot(s.goal-first);
             TrackSlot(c);
-            s.origin=enabled ? s.Position(now) : c;
+            s.origin=enabled ? s.Position(now) : first+c;
             s.start=now;
-            s.goal=c;
+            s.goal=first+c;
             until=now+156;
         }
         for(int i=0;i<capacity;++i) if(!slides[i].visible && slides[i].face) {
@@ -185,7 +174,7 @@ struct CardMotion {
         double lift=(!enabled || t>=1) ? 1 : 1-(1-t)*(1-t)*(1-t);
         double ratio=1-.095*lift;
         double x=drag.pointer.x-Scale(Left())-drag.anchor.x*ratio-pickup.x*(1-lift);
-        double y=drag.pointer.y-Scale(headerHeight)-drag.anchor.y*ratio-pickup.y*(1-lift)-Scale(7)*lift;
+        double y=drag.pointer.y-Scale(gridTop)-drag.anchor.y*ratio-pickup.y*(1-lift)-Scale(7)*lift;
         RECT area=Area();
         double right=area.right-area.left-Scale(cardW)*ratio;
         double bottom=area.bottom-area.top-Scale(cardH)*ratio;
@@ -194,12 +183,10 @@ struct CardMotion {
     void Land(int destination,bool cancel) {
         double now=Now();
         release=Floating(now);
-        if(cancel && enabled) {
-            drag.previewPage=page;
-            drag.to=drag.from;
-            Arrange(now);
-        }
-        int slot=destination%pageSize;
+        scrollTop=cancel ? drag.initialScroll : Reveal(destination);
+        drag.to=destination;
+        if(enabled) Arrange(now);
+        int slot=destination-First();
         target={double(X(slot%columns)),double(Y(slot/columns)),0};
         landAt=now;
         landTime=cancel?215:168;
@@ -212,7 +199,7 @@ struct CardMotion {
         Fill(buffer,dirty,paper);
         int width=Scale(cardW),height=Scale(cardH);
         if(!landing && drag.to>=0) {
-            int slot=drag.to%pageSize;
+            int slot=drag.to-First();
             int x=X(slot%columns),y=Y(slot/columns);
             RECT gap{x,y,x+width,y+height};
             Round(buffer,gap,RGB(162,166,235),12);
@@ -225,7 +212,7 @@ struct CardMotion {
         for(int index=0;index<capacity;++index) {
             auto& s=slides[index];
             if(!s.face || !s.visible) continue;
-            double pos=s.Position(now);
+            double pos=s.Position(now)-First();
             // At a row break, exit on one side and enter on the other. No
             // diagonal flight across unrelated thumbnails.
             int row=pos<0 ? -1 : int(pos)/columns;

@@ -4,9 +4,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '../src/providers.js'), 'utf8');
+const source=['providers_images','providers_video','providers']
+  .map(file=>fs.readFileSync(path.join(__dirname,'../src/'+file+'.js'),'utf8')).join('\n');
 let response, request;
-const [motion, hut, wall] = vm.runInNewContext(source + '\nproviders', {
+const [motion, hut, wall, , , wallpapers, aniBG] = vm.runInNewContext(source + '\nproviders', {
   URLSearchParams, getText(url) { request = url; return response; }
 });
 
@@ -100,6 +101,40 @@ async function wallhaven() {
   assert.equal((await wall.list('all', 'another query'))[0].title, detail.title);
 }
 
+async function imageFeeds() {
+  const item={type:'wallpaper',title:'Blue &amp; Gold',credit_url:'https://wallpapers.com/',
+    thumb:'https://wallpapers.com/images/thumbnail/forest-23.jpg',
+    high:'https://wallpapers.com/images/high/forest-23.jpg',
+    url:'https://wallpapers.com/wallpapers/forest-23.html'};
+  response=JSON.stringify({items:[item,{...item,high:'https://other.invalid/forest.jpg'},
+    {...item,credit_url:'https://other.invalid/'},{...item,thumb:item.thumb+'.exe'}]});
+  const list=await wallpapers.list('all','命运冠位指定');
+  assert.equal(request,'https://wallpapers.com/api/v1/keyword/fate-grand-order?limit=36');
+  assert.equal(list.length,1);
+  assert.equal(list[0].credit,item.credit_url);
+  assert.equal(list[0].title,'Blue & Gold');
+  assert.equal(list[0].file,item.high);
+  assert(!(await wallpapers.list('all','xxx',2)).length);
+  const missing=vm.runInNewContext(source+'\nproviders.find(p=>p.name==="Wallpapers.com")',{
+    getText:async()=>{throw Error('HTTP (404)');}
+  });
+  assert(!(await missing.list('all','no-match')).length);
+
+  const scene={title:'雨夜',page:'https://anibg.com/zh/backgrounds/forest/rain/',
+    image:{time:'night',url:'https://anibg.com/i/s/bg-012/night-1920.jpg',
+      thumbnail:'https://anibg.com/i/s/bg-012/night-640.webp'}};
+  response=JSON.stringify({total:44,results:[scene,{...scene,page:'https://other.invalid/'},
+    {...scene,image:{...scene.image,url:'https://anibg.com.invalid/files/x.jpg'}}]});
+  const night=await aniBG.list('night','',2);
+  const params=new URL(request).searchParams;
+  assert.equal(params.get('time'),'night');
+  assert.equal(params.get('offset'),'16');
+  assert.equal(night.length,1);
+  assert.equal(night[0].file,scene.image.url);
+  assert(night.hasNext);
+  assert(!(await aniBG.list('night','',3)).hasNext);
+}
+
 async function catalog() {
   // Test the combined feed and card reconciliation with the real message
   // protocol, a minimal DOM and canned provider replies, never a network.
@@ -107,7 +142,7 @@ async function catalog() {
   const sent=[], elements={};
   let reply;
   const node=()=>({
-    dataset:{}, children:[], classList:{toggle(){}}, namespaceURI:'svg',
+    dataset:{}, style:{}, children:[], classList:{toggle(){}}, namespaceURI:'svg',
     setAttribute(){}, append(...children){this.children.push(...children);},
     prepend(...children){this.children.unshift(...children);},
     replaceChildren(...children){this.children=children;},
@@ -120,18 +155,18 @@ async function catalog() {
       child.parent=this;
       this.children.splice(ref?this.children.indexOf(ref):this.children.length,0,child);
     },
-    getBoundingClientRect(){return {width:48};}, offsetWidth:65, contains(){return false;}
+    getBoundingClientRect(){return {width:48,height:165};}, offsetWidth:65, contains(){return false;}
   });
   const env=vm.createContext({
     document:{getElementById:id=>elements[id]??=node(),addEventListener(){},createElement:node,createElementNS:node},
     ResizeObserver:class {observe(){}}, Option:class {constructor(label,value){this.label=label;this.value=value;}},
-    getComputedStyle:()=>({columnGap:'6px',paddingLeft:'8px'}),
+    getComputedStyle:()=>({columnGap:'6px',paddingLeft:'8px',rowGap:'15px',gridTemplateColumns:'240px 240px 240px 240px'}),
     window:{chrome:{webview:{postMessage:x=>sent.push(x),addEventListener:(_,fn)=>{reply=fn;}}}},
-    IntersectionObserver:class {disconnect(){} observe(){} takeRecords(){}},
+    IntersectionObserver:class {disconnect(){} observe(){} unobserve(){} takeRecords(){}},
     setTimeout,clearTimeout,URLSearchParams
   });
   const run=code=>vm.runInContext(code,env);
-  run(source+'\n'+js);
+  run(source+'\nconst otherSources=providers.splice(3);\n'+js);
   const beforeResize=sent.length;
   run('strip.clientWidth=420; tabs()');
   assert(run('visibleTopics>0 && visibleTopics<chips.length && !extra.hidden'));
@@ -245,11 +280,11 @@ async function catalog() {
   await settle();
   assert.equal(run("results.map(x=>x.source).join(',')"),'MotionBGs,DesktopHut');
   assert.equal(elements.grid.children[0],firstCard);
-  assert.equal(elements.next.disabled,true);
+  assert.equal(run('more.length'),0);
   filter('image');
   await settle();
   assert.equal(run('results[0].source'),'Wallhaven');
-  assert.equal(elements.next.disabled,false);
+  assert.equal(run('more.length'),1);
   filter('all');
   await settle();
   assert.equal(elements.grid.children.length,3);
@@ -292,11 +327,92 @@ async function catalog() {
   await settle();
   assert(sent.at(-1).startsWith('restore\t'));
   assert.equal(JSON.parse(sent.at(-1).slice(8)).results.length,2);
+  reply({data:'show'});
+
+  // Use all sources at once. Only three lists can occupy native slots at
+  // once and a detail request still starts immediately.
+  run("providers.push(...otherSources); channel='all';category='all';query='';load(1)");
+  assert.equal(run("Array.from(pending.values()).filter(t=>t.started).length"),3);
+  assert(run('pending.size>=9'));
+  run("getText('https://motionbgs.com/test','detail').catch(()=>{})");
+  assert.match(sent.at(-1),/motionbgs\.com\/test/);
+  const sentStart=sent.length;
+  run("abort('detail'); channel='video'; query='x';load(1)");
+  assert.equal(sent.slice(sentStart).filter(x=>x.startsWith('abort')).length,4);
+  const firstID=sent.at(-3).split('\t')[1];
+  reply({data:firstID+'\tok\t'});
+  await settle();
+  assert.match(sent.at(-1),/livewallpapers4free\.com/);
+
+  // A viewport of three rows plus the overscan can never materialize a
+  // full catalog. Exercise loading, eviction, backfill, retry and exhaustion.
+  run(`
+    let offline=false, perBatch=97;
+    providers.splice(0,providers.length,{
+      name:'Fixture',kind:'image',categories:{all:''},
+      async list(c,q,n) {
+        if(offline) throw Error('offline');
+        const items=Array.from({length:perBatch},(_,i)=>({title:'Card',image:'x',url:'i'+n+'-'+i}));
+        if(n===7) items.forEach((item,i)=>item.url='i6-'+i);
+        return Object.assign(items,{hasNext:true});
+      }
+    });
+    grid.clientWidth=1000;
+    scrollBox.clientHeight=540;
+    Object.defineProperty(scrollBox,'scrollHeight',{get:()=>Math.ceil((results.length+skipped%columns)/columns)*180});
+    const down=()=>{scrollBox.scrollTop=scrollBox.scrollHeight-540;scrollBox.onscroll()};
+    channel='all';query='feed';load(1)
+  `);
+  await settle();
+  assert.equal(run('page'),1);
+  assert.equal(run('grid.children.length'),20);
+  run("inactive=true;down()");
+  await settle();
+  assert.equal(run('page'),1);
+  reply({data:'show'});
+  await settle();
+  assert.equal(run('page'),2);
+  run("offline=true;down();down()");
+  await settle();
+  assert.equal(run('page'),2);
+  assert.equal(run('results.length'),194);
+  assert.equal(elements.again.hidden,false);
+  run('offline=false');
+  elements.again.onclick();
+  await settle();
+  for (const page of [4,5,6]) {
+    run('down();down()');
+    await settle();
+    assert.equal(run('page'),page);
+    assert(run('grid.children.length<=32 && results.length<=520'));
+    assert(run('new Set(results.map(i=>i.url)).size===results.length'));
+  }
+  assert.equal(run('skipped'),97);
+  run('down()');
+  await settle();
+  assert.equal(run('more.length'),0);
+  assert.equal(run('page'),6);
+  assert.equal(run('results.length'),485);
+  run('scrollBox.scrollTop=0;scrollBox.onscroll()');
+  await settle();
+  assert.equal(run('skipped'),0);
+  assert.equal(run('results[0].url'),'i1-0');
+  assert.equal(run('scrollBox.scrollTop'),24*180);
+  assert.equal(run('results.filter(i=>i.url==="i2-0").length'),1);
+  assert(run('grid.children.length<=32 && results.length<=520'));
+  reply({data:'hide'});
+  const back=sent.at(-1);
+  reply({data:'show'});
+  reply({data:back});
+  assert.equal(run('scrollBox.scrollTop'),24*180);
+  assert.equal(run('more.length'),1);
+  assert.equal(run('waiting+pending.size'),0);
 }
 
 (async () => {
   await motionBGs();
   await desktopHut();
+  await imageFeeds();
   await wallhaven();
   await catalog();
   console.log('Provider and mixed catalog fixtures passed.');

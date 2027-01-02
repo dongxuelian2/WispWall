@@ -3,7 +3,7 @@
 <meta charset="utf-8">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-wisp'; img-src https://th.wallhaven.cc https://w.wallhaven.cc https://motionbgs.com https://media.wallpaperengine.space https://www.desktophut.com https://media.desktophut.com; media-src https://motionbgs.com https://media.wallpaperengine.space https://media.desktophut.com https://www.desktophut.com; form-action 'none'; base-uri 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-wisp'; img-src https://wallpapers.com https://anibg.com https://livewallpapers4free.com https://wallpaperwaves.com https://konachan.net https://safebooru.org https://images-assets.nasa.gov https://th.wallhaven.cc https://w.wallhaven.cc https://motionbgs.com https://media.wallpaperengine.space https://www.desktophut.com https://media.desktophut.com; media-src https://livewallpapers4free.com https://wallpaperwaves.com https://motionbgs.com https://media.wallpaperengine.space https://media.desktophut.com https://www.desktophut.com; form-action 'none'; base-uri 'none'">
 <title>在线壁纸</title>
 <style>
 :root{font:14px 'Segoe UI','Microsoft YaHei UI',sans-serif;color:#182437;--accent:#4845c9;--line:#dee3ef;--muted:#66748b;--tint:#e9eaff;--bg:#f5f6fa}
@@ -18,7 +18,7 @@ button:not(:disabled):hover{background:var(--tint);color:var(--accent)}
 svg{height:18px;width:18px;flex-shrink:0;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round;stroke-width:1.7;fill:none}
 main{height:100vh;display:flex;flex-direction:column}
 header{padding:15px 24px 9px;flex:none}
-.row,footer,form,#sources,#categories{display:flex;align-items:center;gap:10px}
+.row,form,#sources,#categories{display:flex;align-items:center;gap:10px}
 #sources{gap:3px;padding:3px;border-radius:11px;background:#e8ebf3}
 #channels{display:contents}
 #sources button{font-weight:600;color:#43516b;padding:6px 10px}
@@ -30,12 +30,12 @@ form:focus-within{border-color:var(--accent)}
 input{min-width:60px;width:clamp(160px,26vw,460px);border:none;color:#192545}
 input:focus-visible{outline:none}
 form button{color:var(--accent);font-weight:600}
-#reload{padding:8px;color:#475674}
+#folder,#reload{padding:8px;color:#475674}
 #categories{gap:3px;min-height:29px;margin-top:11px}
 #categories>*{flex:none}
 #categories button{border-radius:24px;padding:4px 10px;min-height:29px;color:#445472;font-size:13px}
 #categories button[aria-pressed=true]{background:var(--accent);color:white}
-#scroll{overflow:auto;flex:1;min-height:0;padding:6px 16px 18px 24px;scrollbar-gutter:stable;scrollbar-width:thin}
+#scroll{overflow-y:auto;overflow-x:hidden;overflow-anchor:none;overscroll-behavior:contain;flex:1;min-height:0;padding:6px 16px 18px 24px;scrollbar-gutter:stable;scrollbar-width:thin}
 #grid{--min-card:clamp(214px,15vw,320px);display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,var(--min-card)),1fr));gap:15px 14px}
 .entry{position:relative;min-width:0;container-type:inline-size}
 .tile{display:block;width:100%;border:1px solid var(--line);text-align:left;padding:0;border-radius:12px;overflow:hidden;background:white;box-shadow:0 2px 4px #17254505;transition:transform .15s,border-color .15s,box-shadow .15s}
@@ -56,12 +56,13 @@ form button{color:var(--accent);font-weight:600}
 .art:has(i) b{max-width:calc(100% - 52px)}
 .art i{width:26px;height:26px;border-radius:50%;right:10px;display:grid;place-items:center}
 .art svg{width:14px;height:14px;fill:white;stroke-width:1.2px}
-.tile strong{font-size:14px;display:block;overflow:hidden;text-overflow:ellipsis;font-weight:600;padding:11px 13px}
-footer{flex:none;padding:9px 24px;border-top:1px solid var(--line);background:white;gap:6px;font-size:13px}
-#count{color:var(--muted);margin-right:auto;white-space:nowrap}
-#folder{color:#455572;padding:6px 10px;margin-right:10px}
-#prev,#next{border-color:var(--line)}
-#page{min-width:54px;text-align:center;color:#384660;white-space:nowrap}
+.tile strong{font-size:14px;line-height:1.4;display:block;overflow:hidden;text-overflow:ellipsis;font-weight:600;padding:11px 13px}
+#count{color:var(--muted);white-space:nowrap;font-size:13px}
+#tail{display:flex;align-items:center;justify-content:center;gap:12px;color:var(--muted);font-size:13px;padding:15px 0 2px}
+#tail button{color:var(--accent);border-color:var(--line);background:white}
+#tail.back:has(#again:not([hidden])){position:sticky;bottom:0;background:var(--bg);padding:8px}
+#credit{color:var(--accent);padding:0;min-height:20px;margin-top:6px;font-size:13px}
+#scroll:focus-visible{outline:none}
 #message{text-align:center;color:var(--muted);padding:12vh 12px}
 #retry{margin:16px auto;background:white;border-color:var(--line)}
 dialog{border:0;border-radius:15px;box-shadow:0 15px 80px #0f152440;width:clamp(min(460px,94vw),calc((100vh - 170px)*16/9),92vw);padding:0;overflow:auto;max-height:calc(100vh - 24px);color:inherit}
@@ -85,18 +86,18 @@ progress{width:100%;accent-color:var(--accent);height:6px;display:block;margin-t
 [hidden]{display:none!important}
 
 @media(max-width:960px){
- header,footer{padding:11px 17px}
+ header{padding:11px 17px}
  #scroll{padding:6px 10px 14px 17px}
  #grid{--min-card:184px;gap:12px}
  #sources button{padding:6px 8px;font-size:13px}
  #categories{margin-top:8px}
 }
 @media(max-width:835px){
+ #count{display:none}
  #sources svg{display:none}
 }
 @media(max-height:520px){
  header{padding:9px 17px 5px}
- footer{padding:6px 17px}
  #categories{margin-top:6px}
  #grid{--min-card:clamp(165px,18vw,214px);gap:12px}
  .tile strong{padding:8px 11px;font-size:13px}
@@ -113,12 +114,9 @@ progress{width:100%;accent-color:var(--accent);height:6px;display:block;margin-t
  .entry:is(:hover,:focus-within) .art b{display:none}
 }
 @media(max-width:740px){
- #count{display:none}
- #folder{margin-right:auto}
  form{width:100%}
  input{width:100%}
  #categories button{padding:4px 7px}
- footer{gap:4px}
 }
 @media(max-width:630px){
  header .row{flex-wrap:wrap;gap:4px}
@@ -136,23 +134,21 @@ progress{width:100%;accent-color:var(--accent);height:6px;display:block;margin-t
 <div id="sources" role="group" aria-label="壁纸类型">
 <div id="channels"></div>
 </div>
+<span id="count"></span>
 <form id="search"><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m16 16 5 5"/></svg>
 <input id="query" type="search" placeholder="搜索壁纸或粘贴链接" maxlength="512" aria-label="搜索壁纸或粘贴链接">
 <button>搜索</button>
 </form>
+<button id="folder" title="下载目录" aria-label="下载目录"><svg viewBox="0 0 24 24"><path d="M3 5h7l2 2h9v12H3zM3 10h18"/></svg></button>
 <button id="reload" title="刷新" aria-label="刷新"><svg viewBox="0 0 24 24"><path d="M19 9a8 8 0 1 0 .4 5M19 3v6h-6"/></svg></button>
 </div>
 <div id="categories" role="group" aria-label="壁纸分类"></div>
 </header>
-<section id="scroll">
+<section id="scroll" tabindex="0" aria-label="在线壁纸列表">
 <div id="grid"></div>
 <div id="message"><p id="hint" role="status">正在连接壁纸站点…</p><button id="retry" hidden>重新加载</button></div>
+<div id="tail" hidden><span id="loading" role="status"></span><button id="again" hidden>重新加载</button></div>
 </section>
-<footer>
-<span id="count"></span>
-<button id="folder"><svg viewBox="0 0 24 24"><path d="M3 5h7l2 2h9v12H3zM3 10h18"/></svg>下载目录</button>
-<button id="prev">上一页</button><span id="page"></span><button id="next">下一页</button>
-</footer>
 </main>
 <dialog id="preview" aria-labelledby="title">
 <div id="stage">
@@ -162,7 +158,7 @@ progress{width:100%;accent-color:var(--accent);height:6px;display:block;margin-t
 </div>
 <div id="details">
 <div class="row">
-<div style="min-width:0"><h2 id="title"></h2><p id="info"></p></div>
+<div style="min-width:0"><h2 id="title"></h2><p id="info"></p><button id="credit" hidden></button></div>
 <button id="source">查看原站 ↗</button>
 </div>
 <progress id="meter" hidden></progress>

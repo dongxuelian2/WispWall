@@ -82,17 +82,23 @@ BOOL WINAPI BodyRead(HINTERNET,LPVOID buffer,DWORD room,LPDWORD n) {
     offset+=*n;
     return TRUE;
 }
-void CheckBody(DWORD length,const wchar_t* expectedError=nullptr) {
+void CheckBody(DWORD length,const wchar_t* expectedError=nullptr,
+               const wchar_t* url=L"https://motionbgs.com/search?q=fixture") {
     offset=failures=0;
     advertised=length;
     auto job=new online::Job;
-    StringCchCopyW(job->url,ARRAYSIZE(job->url),L"https://motionbgs.com/search?q=fixture");
+    StringCchCopyW(job->url,ARRAYSIZE(job->url),url);
     assert(job->Start());
     for(int i=0;i<500 && !InterlockedCompareExchange(&job->done,0,0);++i) Sleep(10);
     if (expectedError) {
         assert(job->done==-1 && !job->text && !wcscmp(job->error,expectedError));
     } else {
         assert(job->done==1 && job->text && offset==payload.size());
+        if (!offset) {
+            assert(!*job->text);
+            job->Release();
+            return;
+        }
         std::wstring expected(payload.size(),0);
         int count=MultiByteToWideChar(CP_UTF8,0,payload.data(),offset,expected.data(),offset);
         assert(count>0);
@@ -130,6 +136,10 @@ void TestBodies() {
     CheckBody(3,L"站点返回的内容无效。");
     payload.clear();
     CheckBody(0,L"站点返回的资源不完整。");
+    const auto emptyList=L"https://safebooru.org/index.php?page=dapi&s=post&q=index&json=1";
+    CheckBody(0,nullptr,emptyList);
+    CheckBody(42,L"站点返回的资源不完整。",emptyList);
+    CheckBody(0,L"站点返回的资源不完整。",L"https://safebooru.org/images/1/example.jpg");
 }
 }
 
@@ -138,6 +148,14 @@ int main() {
     assert(Allowed(L"https://motionbgs.com/dl/4k/1234/"));
     assert(Allowed(L"https://media.desktophut.com/previews/wallpaper.mp4"));
     assert(Allowed(L"https://wallhaven.cc/api/v1/search?categories=111&purity=100"));
+    for(auto host:{L"wallpapers.com",L"wallpaperwaves.com",L"dl.wallpaperwaves.com",
+                   L"livewallpapers4free.com",L"anibg.com",L"konachan.net",L"safebooru.org",
+                   L"images-api.nasa.gov",L"images.nasa.gov",L"images-assets.nasa.gov"}) {
+        std::wstring site=std::wstring(L"https://")+host;
+        assert(Allowed((site+L"/example").c_str()));
+        assert(!Allowed((site+L".invalid/example").c_str()));
+        assert(!Allowed((site+L"@example.invalid/").c_str()));
+    }
     assert(Allowed(L"https://media.wallpaperengine.space/wallpapers/v1/rain-day-night.mp4"));
     assert(!Allowed(L"https://media.wallpaperengine.space/wallpapers/v1/../../other.mp4"));
     assert(!Allowed(L"https://media.wallpaperengine.space/wallpapers/v1/site.js"));
@@ -152,6 +170,9 @@ int main() {
     BaseName(b,L"folderfilebad",L"https://motionbgs.com/dl/4k/1234/?a=2");
     assert(!wcscmp(a,b) && !wcspbrk(a,L"<>:|/\\?*"));
     BaseName(b,L"folderfilebad",L"https://motionbgs.com/dl/4k/1235/");
+    assert(wcscmp(a,b));
+    BaseName(a,L"Sky",L"https://wallpaperwaves.com/ww2-download.php?post=123");
+    BaseName(b,L"Sky",L"https://wallpaperwaves.com/ww2-download.php?post=456");
     assert(wcscmp(a,b));
     wchar_t path[MAX_PATH];
     {

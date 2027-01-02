@@ -86,11 +86,20 @@ static void Resize(int width,int height) {
     auto rect=OuterSize(width,height,GetDpiForWindow(dialog));
     assert(SetWindowPos(dialog,nullptr,0,0,rect.cx,rect.cy,SWP_NOACTIVATE|SWP_NOMOVE|SWP_NOZORDER));
     assert(abs(totalWidth-width)<=1 && abs(totalHeight-height)<=1);
-    assert(columns*rows==pageSize && pageSize<=maxCards);
+    assert(slots>=columns*2 && slots<=Library::limit);
     assert(gridLeft>=22 && gridLeft+(columns-1)*strideX+cardW<=split-22);
-    assert(gridTop+(rows-1)*strideY+cardH<=gridBottom);
     assert(abs((cardW-12)*9-(cardH-45)*16)<=8);
-    assert(page==Pos(selected)/pageSize);
+    assert(scrollTop>=0 && scrollTop<=MaxScroll());
+    for(int c=0;c<slots;++c) {
+        int top=CardTop(c),bottom=top+Scale(cardH);
+        bool shown=tab==Local && At(c)>=0 && top<Scale(gridBottom) && bottom>Scale(gridTop);
+        assert(Shown(IDC_CARD+c)==shown);
+        if(!shown) continue;
+        RECT r;
+        GetWindowRect(Item(IDC_CARD+c),&r);
+        MapWindowPoints(nullptr,dialog,(POINT*)&r,2);
+        assert(r.top==std::max(Scale(gridTop),top) && r.bottom==std::min(Scale(gridBottom),bottom));
+    }
     RECT client{};
     GetClientRect(dialog,&client);
     for(HWND item=GetWindow(dialog,GW_CHILD);item;item=GetWindow(item,GW_HWNDNEXT)) {
@@ -123,7 +132,8 @@ int main() {
     SendMessageW(dialog,WM_GETMINMAXINFO,0,LPARAM(&limits));
     assert(limits.ptMinTrackSize.x==OuterSize(minWidth,minHeight,GetDpiForWindow(dialog)).cx);
     Resize(minWidth,minHeight);
-    assert(pageSize==4 && !Shown(IDC_CARD+4));
+    assert(!Item(220) && !Item(221)); // no paging controls
+    assert(columns==2 && MaxScroll()>0);
     Resize(1250,720);
     assert(columns>=4 && selected==1 && action==Action::Applied);
     Resize(defaultWidth,defaultHeight);
@@ -178,7 +188,7 @@ int main() {
     assert(!drag.ghost && selected==0 && dpi<=96);
     normalBounds={};
     Layout(96);
-    assert(pageSize==9 && columns==3);
+    assert(!MaxScroll() && columns==3);
     Lift(0);
     Hover(277,105);
     Release(710,129); // mouse-up outside the grid cancels, even after a valid target
@@ -205,29 +215,55 @@ int main() {
     }
     Rebuild(10);
     Resize(minWidth,minHeight);
-    assert(page==2 && At(2)==10);
-    Lift(2);
+    assert(scrollTop==MaxScroll() && Shown(IDC_CARD+10-First()));
+    Lift(10-First());
     Resize(1212,724);
     assert(!drag.ghost && selected==10 && GetCapture()!=dialog);
     Resize(defaultWidth,defaultHeight);
     Rebuild(1);
+    // Scrolling clips buttons under the fixed toolbar and footer. Browsing
+    // never changes the detail panel, selection or applied wallpaper.
+    assert(scrollTop==0 && MaxScroll()>0);
+    ScrollTo(Scale(47));
+    assert(selected==1 && First()==0 && Cropped(0)>0 && Shown(IDC_CARD+9));
+    Resize(defaultWidth,defaultHeight);
+    assert(scrollTop==Scale(47));
+    auto thumb=ScrollThumb();
+    int barX=Scale(split-8);
+    SendMessageW(dialog,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(barX,thumb.top+2));
+    assert(GetCapture()==dialog && barGrab==2);
+    SendMessageW(dialog,WM_LBUTTONUP,0,MAKELPARAM(barX,Scale(gridBottom)));
+    assert(GetCapture()!=dialog && barGrab==-1 && scrollTop==MaxScroll() && selected==1);
+    MSG key{};
+    key.message=WM_KEYDOWN;
+    key.hwnd=Item(IDC_CARD+10-First());
+    key.wParam=VK_HOME;
+    assert(FilterSettings(&key) && selected==0 && scrollTop==0);
+    key.hwnd=Item(IDC_CARD);
+    key.wParam=VK_END;
+    assert(FilterSettings(&key) && selected==10 && scrollTop==MaxScroll());
+    Select(1);
+    assert(!scrollTop);
     Lift(1);
-    Hover(655,200);
+    Hover(455,gridBottom-10);
     assert(drag.edge==1);
-    SendMessageW(dialog,WM_TIMER,turnTimer,0);
-    assert(page==0 && drag.previewPage==1 && drag.to==10 && !drag.edge);
-    assert(PreviewIndex(0)==10 && PreviewIndex(1)==-1 && PreviewIndex(2)==-1);
-    Release(455,200); // empty slot on the final page appends
-    assert(selected==10 && page==1 && lib->Find(L":pendulum")==10);
-    Lift(1);
-    SendMessageW(dialog,WM_MOUSEWHEEL,MAKEWPARAM(MK_LBUTTON,WHEEL_DELTA),0);
+    SendMessageW(dialog,WM_TIMER,edgeTimer,0);
+    assert(scrollTop>0 && scrollTop<MaxScroll());
+    for(int i=0;i<100 && drag.edge;++i) SendMessageW(dialog,WM_TIMER,edgeTimer,0);
+    assert(scrollTop==MaxScroll() && drag.to==10 && !drag.edge);
+    assert(PreviewIndex(9-First())==10 && PreviewIndex(10-First())==-1);
+    Release(455,gridBottom-10); // empty final slot appends
+    assert(selected==10 && scrollTop==MaxScroll() && lib->Find(L":pendulum")==10);
+    Lift(10-First());
+    PositionDrag(drag.pointer,-MaxScroll());
     Hover(277,105);
-    assert(drag.previewPage==0 && PreviewIndex(2)==1);
+    assert(!scrollTop && PreviewIndex(2)==1);
     Release(277,105);
-    assert(selected==1 && page==0 && lib->Find(L":pendulum")==1);
+    assert(selected==1 && !scrollTop && lib->Find(L":pendulum")==1);
     Lift(0);
+    PositionDrag(drag.pointer,MaxScroll());
     ReleaseCapture();
-    assert(!drag.ghost && selected==1);
+    assert(!drag.ghost && selected==1 && !scrollTop);
     Send(IDC_SORT,CB_SETCURSEL,1);
     SendMessageW(dialog,WM_COMMAND,MAKEWPARAM(IDC_SORT,CBN_SELCHANGE),LPARAM(Item(IDC_SORT)));
     assert(!CanMove() && lib->sort==1 && !*notice);
@@ -258,7 +294,7 @@ int main() {
     Resize(750,500);
     assert(tab==Preferences && selected==lib->Find(media) && Checked(IDC_BATTERY));
     Send(IDC_RESET_SIZE,BM_CLICK);
-    assert(totalWidth==defaultWidth && totalHeight==defaultHeight && pageSize==9);
+    assert(totalWidth==defaultWidth && totalHeight==defaultHeight && columns==3);
     Send(IDC_REMEMBER,BM_CLICK);
     assert(!rememberSize);
     Send(IDC_STARTUP,BM_CLICK);
@@ -286,6 +322,37 @@ int main() {
     assert(!SettingsOpen() && closed==1);
     assert(OpenLibrary(nullptr,file));
     assert(lib->Find(L":pendulum")==1 && lib->sort==1 && lib->Find(media)>=0);
+    // Stress the full library without writing it to the user's catalogue.
+    lib->sort=0;
+    for(int i=lib->count;i<Library::limit;++i) {
+        Source extra{Kind::Image};
+        StringCchPrintfW(extra.path,ARRAYSIZE(extra.path),L"%ls-library-%d.jpg",file,i);
+        assert(lib->Add(extra)==i);
+    }
+    Rebuild(0);
+    UINT lines=3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);
+    Send(IDC_CARD,WM_MOUSEWHEEL,MAKEWPARAM(0,-WHEEL_DELTA/2),0);
+    if(lines) assert(scrollTop>0 && scrollTop<ViewHeight());
+    int partial=scrollTop;
+    POINT middle{Scale(100),Scale(150)};
+    ClientToScreen(dialog,&middle);
+    MSG wheel{};
+    wheel.hwnd=Item(IDC_SORT);
+    wheel.message=WM_MOUSEWHEEL;
+    wheel.wParam=MAKEWPARAM(0,-WHEEL_DELTA);
+    wheel.lParam=MAKELPARAM(middle.x,middle.y);
+    assert(FilterSettings(&wheel) && !lib->sort);
+    if(lines) assert(scrollTop>partial);
+    assert(scrollTop<MaxScroll() && selected==0);
+    // Recycled slots keep the visible covers and the offscreen selection.
+    for(auto& t:thumbs) t.loaded=true;
+    ScrollTo(MaxScroll());
+    assert(First()>0 && At(Library::limit-1-First())==Library::limit-1);
+    for(int i=0;i<Library::limit;++i) assert(thumbs[i].loaded==(i==0 || i>=First()));
+    assert(selected==0 && !Shown(IDC_CARD+Library::limit-First()));
+    SetDlgItemTextW(dialog,IDC_SEARCH,L"周期表");
+    assert(!scrollTop && !MaxScroll() && filtered==1 && Shown(IDC_CARD));
     CloseSettings();
     assert(!ImportOnline(media));
     assert(DeleteFileW(media));
