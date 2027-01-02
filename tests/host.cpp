@@ -49,6 +49,16 @@ BOOL Report(HWND,const wchar_t* text){report=text;return TRUE;}
 #define SetWindowTextW simulation::Report
 #include "main.cpp"
 
+namespace update {
+void Start(HWND){}
+void Tick(){}
+Status updates{};
+const Status& Get(){return updates;}
+bool TakeOver(const wchar_t*,HANDLE&,Desktop&){return false;}
+bool Relaunch(HANDLE,const wchar_t*,HANDLE,const Desktop&){return false;}
+}
+bool OnlineDownloading(){return false;}
+bool SpaceDownloading(){return false;}
 void SyncPlayback(){ ++simulation::refreshCount; }
 void SyncSettings(){}
 void ShowSettings(HWND){}
@@ -134,11 +144,21 @@ int main(){
      slots[i].source.path[0]=i?L'B':L'A';
  }
  const Source a=slots[0].source,b=slots[1].source;
+ login::Saved rows[limit]{};
+ assert(CaptureDesktop(rows)==2 && rows[0].path[0]==L'A' && rows[1].path[0]==L'B');
+ assert(!wcscmp(rows[1].device,screens[1].device));
  assert(!CancelSource(0,a) && !CancelSource(1,b) && !CancelSource(3,a));
  assert(slots[0].Active() && slots[1].Active());
  assert(CancelSource(1,a) && !slots[0].Active() && slots[1].Active());
  slots[0]=slots[1];
  StringCchCopyW(slots[0].device,CCHDEVICENAME,screens[0].device);
  assert(CancelSource(0,b) && !Any());
+ MSG msg{};
+ update::updates.state=update::State::Downloading;
+ SettingsClosed();
+ assert(!PeekMessageW(&msg,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE));
+ update::updates.state=update::State::InstallFailed;
+ SettingsClosed();
+ assert(PeekMessageW(&msg,nullptr,WM_QUIT,WM_QUIT,PM_REMOVE) && msg.message==WM_QUIT);
  std::puts("Power events, pause precedence and monitor-specific cancellation passed.");
 }

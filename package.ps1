@@ -2,6 +2,8 @@
 param([string] $Build = 'build')
 $ErrorActionPreference = 'Stop'
 $bin = (Resolve-Path -LiteralPath $Build).Path
+$version = (Get-Item -LiteralPath (Join-Path $bin 'WispWall.exe')).VersionInfo.ProductVersion
+if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Missing WispWall version resource' }
 $dest = Join-Path $PSScriptRoot 'dist\WispWall'
 $examples = Join-Path $dest 'examples'
 New-Item -ItemType Directory -Force -Path $examples | Out-Null
@@ -36,5 +38,8 @@ try {
         }
     } finally { $archive.Dispose() }
 } finally { $stream.Dispose() }
-Get-Item -LiteralPath $zip | Select-Object FullName,Length
-Get-FileHash -Algorithm SHA256 -LiteralPath $zip
+$package = Get-Item -LiteralPath $zip
+$digest = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+"$digest  $($package.Name)" | Set-Content -LiteralPath "$zip.sha256" -Encoding ascii
+Write-Output "WispWall v$version"
+Get-Item -LiteralPath $zip,"$zip.sha256" | Select-Object FullName,Length

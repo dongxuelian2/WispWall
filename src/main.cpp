@@ -3,6 +3,8 @@
 #include "desktop.h"
 #include "login.h"
 #include "daily.h"
+#include "update.h"
+#include "update_install.h"
 #include <shellapi.h>
 #include <shobjidl.h>
 #include <wtsapi32.h>
@@ -22,6 +24,7 @@ constexpr UINT refreshTimer = 1, retryTimer = 2, dailyTimer = 3;
 constexpr unsigned limit = daily::monitors;
 HINSTANCE instance;
 HWND control;
+HANDLE single;
 UINT taskbar;
 bool manual, locked, off, suspended, global, watching, input, pending, busy, shuttingDown;
 daily::State schedule;
@@ -437,8 +440,7 @@ static void CheckDaily(bool rearm);
 
 bool StartsAtLogin() { return login::Enabled(); }
 
-static bool RememberDesktop() {
-    login::Saved rows[limit]{};
+static unsigned CaptureDesktop(login::Saved (&rows)[limit]) {
     unsigned n=0;
     for (auto& s : slots) if (s.Active()) {
         auto& r=rows[n++];
@@ -450,7 +452,26 @@ static bool RememberDesktop() {
         r.audio=s.options.audio;
         r.global=global;
     }
+    return n;
+}
+static bool RememberDesktop() {
+    login::Saved rows[limit]{};
+    unsigned n=CaptureDesktop(rows);
     return login::Write(rows,n);
+}
+bool RestartForUpdate(HANDLE executable) {
+    if (shuttingDown || busy || choosing) return false;
+    if (OnlineDownloading() || SpaceDownloading())
+        return Warn(L"有壁纸正在下载，请等下载完成后再更新。");
+    update::Desktop desktop{};
+    desktop.count=CaptureDesktop(desktop.rows);
+    desktop.paused=manual;
+    desktop.global=global;
+    desktop.visible=SettingsOpen();
+    if (!update::Relaunch(executable,update::Get().version,single,desktop)) return false;
+    shuttingDown=true;
+    PostQuitMessage(0);
+    return true;
 }
 bool StartAtLogin(bool enabled) {
     if (enabled && !RememberDesktop()) return false;
@@ -490,9 +511,7 @@ void PausePlayback(bool pause) {
     Refresh();
     SyncPlayback();
 }
-static void RestoreDesktop() {
-    login::Saved rows[limit]{};
-    unsigned n=login::Read(rows,limit);
+static void RestoreDesktop(const login::Saved* rows,unsigned n,bool show=false) {
     for (unsigned i=0;i<n;++i) {
         const auto& r=rows[i];
         if (!login::Valid(r)) continue;
@@ -507,7 +526,8 @@ static void RestoreDesktop() {
             global=r.global!=0;
         }
     }
-    if (!Any() && !DailyEnabled()) { PostQuitMessage(0); return; }
+    if (show) { ShowSettings(control); SwitchTab(2); }
+    if (!Any() && !DailyEnabled()) { if (!SettingsOpen()) PostQuitMessage(0); return; }
     Watch();
     CheckDaily(false);
     Refresh();
@@ -758,7 +778,8 @@ void StopUsing(const wchar_t* path) {
 }
 
 void SettingsClosed() {
-    if (!Any() && !DailyEnabled() && !shuttingDown) PostQuitMessage(0);
+    if (!Any() && !DailyEnabled() && !shuttingDown && update::Get().state!=update::State::Downloading)
+        PostQuitMessage(0);
 }
 
 namespace {
@@ -800,7 +821,9 @@ void Menu() {
         AppendMenuW(menu,MF_STRING|MF_GRAYED,0,L"电池供电，已自动暂停");
         AppendMenuW(menu,MF_STRING|(manual ? MF_CHECKED : 0),2,L"插电后保持暂停");
     } else AppendMenuW(menu,MF_STRING,2,manual ? L"继续播放" : L"暂停全部");
-    AppendMenuW(menu,MF_STRING,5,L"设置…");
+    auto state=update::Get().state;
+    AppendMenuW(menu,MF_STRING,5,state==update::State::Available || state==update::State::InstallFailed ?
+                L"设置 · 有新版本" : L"设置…");
     AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     AppendMenuW(menu,MF_STRING,4,L"退出并还原桌面");
     POINT point;
@@ -904,6 +927,11 @@ LRESULT CALLBACK Control(HWND w, UINT msg, WPARAM a, LPARAM b) {
         return 0;
     case WM_TIMER:
         KillTimer(w,a);
+        if (a == update::timer) {
+            bool installing=update::Get().state==update::State::Downloading;
+            update::Tick();
+            if (installing && !SettingsOpen()) SettingsClosed();
+        }
         if (a == dailyTimer) CheckDaily(true);
         if (a == refreshTimer) { pending = false; Refresh(); }
         if (a == retryTimer) {
@@ -992,7 +1020,7 @@ int Forward(HWND w, Request& r) {
                                SMTO_ABORTIFHUNG,10000,&result) && result ? 0 : 1;
 }
 
-int Run(Request& r) {
+int Run(Request& r,const wchar_t* handoff) {
     WNDCLASSW wc{};
     wc.hInstance = instance;
     wc.lpfnWndProc = Surface;
@@ -1005,6 +1033,17 @@ int Run(Request& r) {
     control = CreateWindowExW(WS_EX_TOOLWINDOW,controlClass,L"",WS_POPUP,0,0,0,0,
                               nullptr,nullptr,instance,nullptr);
     if (!control) return 1;
+    // Only acknowledge a replacement once the new host has initialized COM
+    // and successfully registered and created its control window.
+    std::unique_ptr<update::Desktop> resume;
+    if (handoff) {
+        resume.reset(new(std::nothrow) update::Desktop);
+        if (!resume || !update::TakeOver(handoff,single,*resume)) {
+            DestroyWindow(control);
+            return 1;
+        }
+    }
+    update::Start(control);
     LoadBatteryPolicy();
     EnumDisplayMonitors(nullptr,nullptr,Collect,0);
     schedule=daily::Read();
@@ -1012,8 +1051,16 @@ int Run(Request& r) {
         Watch();
         if (!ArmDaily()) Tray(NIM_MODIFY,L"无法设置每日随机计时器。");
     }
-    if (r.action==Action::Restore) RestoreDesktop();
-    else {
+    if (resume) {
+        manual=resume->paused!=FALSE;
+        global=resume->global!=FALSE;
+        RestoreDesktop(resume->rows,resume->count,resume->visible!=FALSE);
+        resume.reset();
+    } else if (r.action==Action::Restore) {
+        login::Saved rows[limit]{};
+        unsigned n=login::Read(rows,limit);
+        RestoreDesktop(rows,n);
+    } else {
         if (!Dispatch(r)) return 1;
         CheckDaily(false);
     }
@@ -1024,6 +1071,7 @@ int Run(Request& r) {
         DispatchMessageW(&msg);
     }
     shuttingDown = true;
+    KillTimer(control,update::timer);
     KillTimer(control,dailyTimer);
     CloseSettings();
     TrackCoverage(false);
@@ -1046,6 +1094,14 @@ int WINAPI wWinMain(HINSTANCE module,HINSTANCE,LPWSTR,int) {
     int argc = 0;
     auto argv = CommandLineToArgvW(GetCommandLineW(),&argc);
     Request r;
+    if (argv && argc==3 && !wcscmp(argv[1],L"--updated")) {
+        if (FAILED(RoInitialize(RO_INIT_SINGLETHREADED))) return 1;
+        int result=Run(r,argv[2]);
+        LocalFree(argv);
+        RoUninitialize();
+        if (single) CloseHandle(single);
+        return result;
+    }
     if (!argv || !Parse(argc,argv,r)) {
         Print(L"WispWall.exe [文件路径 | :pendulum | :turbulence | :starlight | :aurora | :elements | :matrix | :sunset]\r\n"
               L"[--monitor N | --all] [--fps 1..240] [--scale 25..100] [--input-hz 1..120]\r\n"
@@ -1054,7 +1110,7 @@ int WINAPI wWinMain(HINSTANCE module,HINSTANCE,LPWSTR,int) {
         return argc == 2 && !lstrcmpW(argv[1],L"--help") ? 0 : 2;
     }
     LocalFree(argv);
-    HANDLE single = CreateMutexW(nullptr,FALSE,L"Local\\WispWall.Instance.1");
+    single = CreateMutexW(nullptr,FALSE,L"Local\\WispWall.Instance.1");
     if (!single) return 1;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         if (r.action==Action::Restore) return 0;
@@ -1068,7 +1124,7 @@ int WINAPI wWinMain(HINSTANCE module,HINSTANCE,LPWSTR,int) {
     if (r.action==Action::Restore) { if(!StartsAtLogin()) return 0; }
     else if (r.action != Action::Play && r.action != Action::Settings) return 0;
     if (FAILED(RoInitialize(RO_INIT_SINGLETHREADED))) return 1;
-    int result = Run(r);
+    int result = Run(r,nullptr);
     RoUninitialize();
     CloseHandle(single);
     return result;
