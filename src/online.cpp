@@ -11,6 +11,7 @@ HWND OnlineWindow() { return browser; }
 void CloseOnline() { if (browser) DestroyWindow(browser); browser=nullptr; }
 
 #ifndef WISPWALL_WEB
+bool OnlineDownloading() { return false; }
 void RememberSpace(const wchar_t*) {}
 void LayoutOnline(RECT bounds) { Position(bounds); }
 void HideOnline() { if (browser) ShowWindow(browser,SW_HIDE); }
@@ -430,6 +431,10 @@ LRESULT CALLBACK OnlineProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
 }
 } // namespace
 
+bool OnlineDownloading() {
+    auto c=Panel(browser);
+    return c && c->file;
+}
 void RememberSpace(const wchar_t* media) {
     constexpr wchar_t prefix[]=L"https://media.wallpaperengine.space/wallpapers/";
     if (!media || wcsncmp(media,prefix,ARRAYSIZE(prefix)-1) || !online::Allowed(media) ||

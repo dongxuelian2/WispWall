@@ -6,6 +6,8 @@ void ShowSettings(HWND owner);
 void ShowOnline(HWND owner, RECT bounds);
 void HideOnline();
 void CloseOnline();
+bool OnlineDownloading();
+bool SpaceDownloading();
 void LayoutOnline(RECT bounds);
 HWND OnlineWindow();
 void OpenSpace();
@@ -40,6 +42,7 @@ bool PlaybackPaused();
 void PausePlayback(bool pause);
 void SyncPlayback();
 void SyncSettings();
+void SyncUpdates();
 void StopUsing(const wchar_t* path);
 HICON AppIcon(); // shared, owned by the module
 

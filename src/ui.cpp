@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "resource.h"
 #include "library.h"
+#include "update.h"
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -68,6 +69,7 @@ Action action;
 constexpr int localIds[]={IDC_SEARCH,IDC_SORT,IDC_REMOVE,IDC_UNDO,IDC_TUNE,IDOK};
 constexpr int prefIds[]={IDC_STARTUP,IDC_GLOBAL,IDC_AUDIO,IDC_RESTORE,IDC_DEFAULTS,IDC_APPLY_OPTIONS,
                          IDC_DAILY,IDC_SHUFFLE,IDC_PREVIOUS,IDC_BATTERY,IDC_REMEMBER,IDC_RESET_SIZE,
+                         IDC_AUTO_UPDATE,IDC_UPDATE,
                          IDC_FPS,IDC_SCALE,IDC_INPUT,IDC_FPS_SPIN,IDC_SCALE_SPIN,IDC_INPUT_SPIN};
 constexpr UINT_PTR chromeTimer=64;
 constexpr int headerHeight=65;
@@ -88,7 +90,7 @@ struct Transition {
         return true;
     }
 } marker,scroll;
-constexpr int switchIds[]={IDC_STARTUP,IDC_GLOBAL,IDC_AUDIO,IDC_DAILY,IDC_BATTERY,IDC_REMEMBER};
+constexpr int switchIds[]={IDC_STARTUP,IDC_GLOBAL,IDC_AUDIO,IDC_DAILY,IDC_BATTERY,IDC_REMEMBER,IDC_AUTO_UPDATE};
 constexpr int switchCount=ARRAYSIZE(switchIds);
 Transition knobs[switchCount];
 bool AnimateUI() {
@@ -280,12 +282,16 @@ void Save() {
 bool Scene(Kind kind){return kind==Kind::Scene || kind==Kind::Pendulum;}
 bool Interactive(Kind kind){return Scene(kind) || kind==Kind::Elements || kind==Kind::Web;}
 Kind SelectedKind(){return selected<0?Kind::None:lib->items[selected].kind;}
+bool HasUpdate() {
+    auto state=update::Get().state;
+    return state==update::State::Available || state==update::State::InstallFailed;
+}
 // Logical coordinates shared by the owner-drawn panels and child controls.
 struct SettingsLayout {
     int w=std::min((totalWidth-66)/2,520),left=(totalWidth-w*2-18)/2,right=left+w+18;
     int pad=w<400?15:21,inner=w-2*pad,x=left+pad,y=right+pad;
     int h=std::min(totalHeight-147,494),top=74+(totalHeight-147-h)/4;
-    int bar=top+h+12,step=(h-108)/4,first=top+h-4*step;
+    int bar=top+h+12,step=(h-108)/5,first=top+h-5*step;
     int col=(inner+12)/3,photo=top+int(h*.155),fields=top+int(h*.46),
         sound=top+int(h*.735),restore=top+h-std::min(41,h/10);
     int row(int i)const{return first+step*i+step/2;}
@@ -317,16 +323,25 @@ void PaintSettings(HDC dc) {
     else StringCchCopyW(screen,32,m?L"主屏幕":L"所有显示器");
     StringCchPrintfW(scope,64,L"已下载 %d 款 · %ls · 每天零点",downloaded,screen);
     Text(dc,scope,Box(x,p.top+39,w,22),Caption,muted);
-    auto row=[&](int i,const wchar_t *name,const wchar_t *desc) {
-        int mid=p.row(i);
+    auto row=[&](int i,const wchar_t *name,const wchar_t *desc,COLORREF color=muted) {
+        int mid=p.row(i),width=w-(i>=3?172:65);
         Fill(dc,Box(x,p.first+i*p.step,w,1),faint);
-        Text(dc,name,Box(x,mid-(desc?23:14),w-70,28),Bold);
-        if(desc) Text(dc,desc,Box(x,mid+4,w-65,21),Caption,muted);
+        Text(dc,name,Box(x,mid-(desc?21:11),width,22),Bold);
+        if(desc) Text(dc,desc,Box(x,mid+1,width,20),Caption,color);
     };
     row(0,L"使用电池时暂停",L"接通电源后自动恢复");
     row(1,L"多屏同步暂停",L"任一屏幕被完全遮挡时暂停所有壁纸");
     row(2,L"开机自启动",undoStartup?nullptr:L"登录时恢复上次的动态壁纸");
     row(3,L"记住窗口大小",nullptr);
+    using update::State;
+    const auto& status=update::Get();
+    wchar_t version[96]=L"v" WISP_VERSION;
+    bool failed=status.state==State::Failed || status.state==State::InstallFailed;
+    if(status.state==State::Available || status.state==State::Downloading)
+        StringCchPrintfW(version,96,L"v" WISP_VERSION L" → v%ls",status.version);
+    else if(status.state==State::Current) StringCchCatW(version,96,L" · 已是最新");
+    else if(failed) StringCchCatW(version,96,status.state==State::Failed?L" · 检查失败":L" · 更新失败");
+    row(4,L"自动检查更新",version,failed?RGB(174,54,51):HasUpdate()?active:muted);
     Text(dc,L"播放参数",Box(y,p.top+9,w-114,30),Heading);
     Fill(dc,Box(y,p.photo-6,w,1),faint);
     wchar_t name[260]=L"尚未选择壁纸";
@@ -474,7 +489,8 @@ void Button(const DRAWITEMSTRUCT& item,HDC dc) {
     bool hover=id==hot;
     const bool nav=id==IDC_LOCAL || id==IDC_ONLINE || id==IDC_PREFERENCES;
     Fill(dc,r,(nav || id==IDOK || id==IDC_DEFAULTS || id==IDC_RESTORE || id==IDC_REVERT_START ||
-               id==IDC_SHUFFLE || id==IDC_PREVIOUS || id==IDC_RESET_SIZE || id==IDC_BROWSE || id==IDC_TUNE) ? white : paper);
+               id==IDC_SHUFFLE || id==IDC_PREVIOUS || id==IDC_RESET_SIZE || id==IDC_UPDATE ||
+               id==IDC_BROWSE || id==IDC_TUNE) ? white : paper);
     if(nav) {
         wchar_t title[24];
         GetWindowTextW(item.hwndItem,title,24);
@@ -485,6 +501,7 @@ void Button(const DRAWITEMSTRUCT& item,HDC dc) {
             Round(dc,fill,pressed?RGB(230,232,252):paper,8);
         }
         Text(dc,title,r,activeTab?Bold:Normal,activeTab?accent:hover?ink:muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+        if(id==IDC_PREFERENCES && HasUpdate()) Round(dc,Box(navWidth[2]/2+17,8,7,7),active,4);
         if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) DrawFocusRect(dc,&r);
         return;
     }
@@ -496,7 +513,7 @@ void Button(const DRAWITEMSTRUCT& item,HDC dc) {
     } else {
         wchar_t name[48];
         GetWindowTextW(item.hwndItem,name,ARRAYSIZE(name));
-        bool primary=id==IDOK || id==IDC_BROWSE || id==IDC_APPLY_OPTIONS;
+        bool primary=id==IDOK || id==IDC_BROWSE || id==IDC_APPLY_OPTIONS || (id==IDC_UPDATE && HasUpdate());
         COLORREF bg=primary ? pressed ? RGB(47,43,157) : hover ? RGB(86,85,222) : accent :
                     pressed ? faint : hover ? RGB(230,232,252) : white;
         if(!enabled) bg=RGB(234,237,243);
@@ -563,6 +580,16 @@ void SetOptions(const Options& o,bool global) {
     RefreshSwitches();
 }
 void Enable(int id,bool on){EnableWindow(Item(id),on);}
+void RequestUpdate() {
+    using update::State;
+    auto status=update::Get();
+    if(status.state==State::Checking || status.state==State::Downloading) return;
+    if(!HasUpdate()) {update::Check();return;}
+    wchar_t message[160];
+    StringCchPrintfW(message,160,L"现在更新到 WispWall v%ls 吗？\n\n下载并校验后，WispWall 将自动重启。",status.version);
+    if(MessageBoxW(dialog,message,L"更新 WispWall",MB_OKCANCEL|MB_ICONINFORMATION|MB_DEFBUTTON2)==IDOK &&
+       dialog && HasUpdate() && !wcscmp(status.version,update::Get().version)) update::Install();
+}
 void PlaceCards(bool rebind,bool covered=false) {
     if(rebind) TrimCovers();
     bool relabel[Library::limit]{};
@@ -1282,6 +1309,7 @@ void Arrange(bool rebuild=false) {
     button(IDC_SHUFFLE,L"换一张",x,p.top+65,(w-10)/2,32);
     button(IDC_PREVIOUS,L"恢复上一张",x+(w-10)/2+10,p.top+65,(w-10)/2,32);
     button(IDC_RESET_SIZE,L"默认大小",x+w-164,p.row(3)-16,96,32);
+    button(IDC_UPDATE,L"检查更新",x+w-164,p.row(4)-16,96,32);
     for(int i=0;i<3;++i) {
         int left=y+i*p.col;
         control(IDC_FPS+i,L"Edit",L"",ES_NUMBER|ES_AUTOHSCROLL,left,p.fields,p.col-38,34,WS_EX_CLIENTEDGE);
@@ -1293,8 +1321,9 @@ void Arrange(bool rebuild=false) {
         }
         if(rebuild) Send(IDC_FPS+i,EM_SETMARGINS,EC_LEFTMARGIN,Scale(6));
     }
-    const wchar_t* checks[]={L"开机自启动",L"多屏同步暂停",L"随系统声音律动",L"每日随机",L"使用电池时暂停",L"记住窗口大小"};
-    int sy[]={p.row(2),p.row(1),p.sound,p.top+25,p.row(0),p.row(3)};
+    const wchar_t* checks[]={L"开机自启动",L"多屏同步暂停",L"随系统声音律动",L"每日随机",L"使用电池时暂停",L"记住窗口大小",L"自动检查更新"};
+    int sy[]={p.row(2),p.row(1),p.sound,p.top+25,p.row(0),p.row(3),p.row(4)};
+    static_assert(ARRAYSIZE(checks)==switchCount && ARRAYSIZE(sy)==switchCount);
     for(int i=0;i<switchCount;++i) {
         control(switchIds[i],L"Button",checks[i],BS_AUTOCHECKBOX,(i==2?y:x)+w-56,sy[i]-17,56,34);
         if(!ready) SetWindowSubclass(Item(switchIds[i]),SwitchProc,i,0);
@@ -1381,6 +1410,7 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         Send(IDC_SORT,CB_ADDSTRING,0,LPARAM(L"按类型排序"));
         Send(IDC_SORT,CB_SETCURSEL,lib->sort);
         CheckDlgButton(w,IDC_STARTUP,StartsAtLogin()?BST_CHECKED:BST_UNCHECKED);
+        SyncUpdates();
         ListDisplays();
         LoadDisplay();
         if(readOnly) Notify(L"无法读取原壁纸库，已进入临时模式，未覆盖原数据。");
@@ -1573,6 +1603,12 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
             if(IsZoomed(w)) ShowWindow(w,SW_RESTORE);
             normalBounds={};
             Layout(GetDpiForWindow(w));
+        } else if(id==IDC_AUTO_UPDATE) {
+            bool ok=update::SetAutomatic(Checked(id));
+            if(!ok) SyncUpdates();
+            Notify(ok?L"":L"无法保存自动检查更新设置。");
+        } else if(id==IDC_UPDATE) {
+            RequestUpdate();
         } else if(id==IDC_RESTORE) {
             int n=lib->Restore();
             ClearSearch(); Rebuild(selected);
@@ -1622,6 +1658,24 @@ bool OpenLibrary(HWND owner,const wchar_t* testPath=nullptr) {
 }
 } // namespace
 
+void SyncUpdates() {
+    if(!dialog || !ready) return;
+    using update::State;
+    const auto& status=update::Get();
+    auto state=status.state;
+    CheckDlgButton(dialog,IDC_AUTO_UPDATE,status.automatic?BST_CHECKED:BST_UNCHECKED);
+    SetWindowTextW(Item(IDC_UPDATE),state==State::Checking?L"正在检查…":
+        state==State::Downloading?L"正在下载…":state==State::Available?L"立即更新":
+        state==State::InstallFailed?L"重试更新":state==State::Failed?L"重新检查":L"检查更新");
+    Enable(IDC_UPDATE,state!=State::Checking && state!=State::Downloading);
+    InvalidateRect(Item(IDC_PREFERENCES),nullptr,FALSE);
+    if(tab==Preferences) {
+        RefreshSwitches(true);
+        SettingsLayout p;
+        auto r=Box(p.x,p.first+4*p.step,p.inner,p.step);
+        InvalidateRect(dialog,&r,FALSE);
+    }
+}
 void SyncPlayback() {
     if(!dialog) return;
     RECT r=Box(split,totalHeight-115,totalWidth-split,60);

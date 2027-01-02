@@ -3,8 +3,33 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <windows.h>
+static int UpdatePrompt(HWND,const wchar_t*,const wchar_t*,UINT);
+#define MessageBoxW UpdatePrompt
 #include "../src/ui.cpp"
+#undef MessageBoxW
 
+namespace update {
+Status status{State::Idle,true,{}};
+bool writable=true;
+int checks=0,installs=0;
+const Status& Get(){return status;}
+bool SetAutomatic(bool enabled){
+    if(!writable) return false;
+    status.automatic=enabled;
+    SyncUpdates();
+    return true;
+}
+void Check(){++checks;status.state=State::Checking;SyncUpdates();}
+void Install(){++installs;status.state=State::Downloading;SyncUpdates();}
+}
+static int promptResult=IDCANCEL,prompts=0;
+static int UpdatePrompt(HWND owner,const wchar_t* text,const wchar_t*,UINT flags) {
+    assert(owner==dialog && wcsstr(text,L"v1.2.3") && wcsstr(text,L"重启"));
+    assert((flags&MB_TYPEMASK)==MB_OKCANCEL && (flags&MB_DEFMASK)==MB_DEFBUTTON2);
+    ++prompts;
+    return promptResult;
+}
 static int applied=0,closed=0,online=0;
 static unsigned expectedMonitor=1;
 static bool automatic=false,allowApply=true;
@@ -111,6 +136,54 @@ static void Resize(int width,int height) {
         assert(r.right>r.left && r.bottom>r.top);
     }
 }
+static void CheckUpdateControls() {
+    using namespace update;
+    auto expect=[](const wchar_t* label,bool enabled=true) {
+        wchar_t actual[32];
+        GetDlgItemTextW(dialog,IDC_UPDATE,actual,32);
+        assert(!wcscmp(actual,label) && !!IsWindowEnabled(Item(IDC_UPDATE))==enabled);
+    };
+    assert(Shown(IDC_AUTO_UPDATE) && Shown(IDC_UPDATE) && Checked(IDC_AUTO_UPDATE));
+    RECT button,toggle,above;
+    GetWindowRect(Item(IDC_UPDATE),&button);
+    GetWindowRect(Item(IDC_AUTO_UPDATE),&toggle);
+    GetWindowRect(Item(IDC_RESET_SIZE),&above);
+    assert(button.right<toggle.left && button.top>above.bottom);
+    writable=false;
+    Send(IDC_AUTO_UPDATE,BM_CLICK);
+    assert(Checked(IDC_AUTO_UPDATE) && *notice);
+    writable=true;
+    Send(IDC_AUTO_UPDATE,BM_CLICK);
+    assert(!status.automatic && !Checked(IDC_AUTO_UPDATE) && !*notice);
+    expect(L"检查更新");
+    Send(IDC_UPDATE,BM_CLICK);
+    assert(checks==1 && !installs && !prompts);
+    expect(L"正在检查…",false);
+    status.state=State::Failed;
+    SyncUpdates();
+    expect(L"重新检查");
+    Send(IDC_UPDATE,BM_CLICK);
+    assert(checks==2);
+    status={State::Available,false,L"1.2.3"};
+    SyncUpdates();
+    assert(HasUpdate() && !installs && !prompts);
+    expect(L"立即更新");
+    Send(IDC_UPDATE,BM_CLICK);
+    assert(!installs && prompts==1);
+    promptResult=IDOK;
+    Send(IDC_UPDATE,BM_CLICK);
+    expect(L"正在下载…",false);
+    assert(installs==1 && prompts==2);
+    status.state=State::InstallFailed;
+    SyncUpdates();
+    expect(L"重试更新");
+    Send(IDC_UPDATE,BM_CLICK);
+    assert(installs==2 && prompts==3);
+    status.state=State::Current;
+    SyncUpdates();
+    assert(!HasUpdate() && !Checked(IDC_AUTO_UPDATE));
+    expect(L"检查更新");
+}
 // Exercise the real HWND repaint order without showing or activating a window.
 // Sample the surface immediately, before a pending WM_PAINT could hide a flash.
 static void CheckScrollFrames() {
@@ -182,6 +255,7 @@ int main() {
     assert(Shown(IDC_LOCAL) && Shown(IDC_ONLINE) && Shown(IDC_PREFERENCES));
     assert(!Shown(IDC_STARTUP) && !Shown(IDC_GLOBAL) && !Shown(IDC_AUDIO) && !Shown(IDC_FPS));
     assert(!Item(IDC_PLAY_PAUSE) && !Shown(IDC_DAILY) && !Shown(IDC_BATTERY));
+    assert(!Shown(IDC_AUTO_UPDATE) && !Shown(IDC_UPDATE));
     assert(GetWindowLongW(dialog,GWL_STYLE)&WS_THICKFRAME);
     assert(GetWindowLongW(dialog,GWL_STYLE)&WS_MAXIMIZEBOX);
     assert(action==Action::Applied);
@@ -350,6 +424,7 @@ int main() {
     assert(onBattery);
     Resize(750,500);
     assert(tab==Preferences && selected==lib->Find(media) && Checked(IDC_BATTERY));
+    CheckUpdateControls();
     Send(IDC_RESET_SIZE,BM_CLICK);
     assert(totalWidth==defaultWidth && totalHeight==defaultHeight && columns==3);
     Send(IDC_REMEMBER,BM_CLICK);
@@ -377,7 +452,9 @@ int main() {
     assert(SettingsOpen() && tab==Local && !Shown(IDC_STARTUP));
     SendMessageW(dialog,WM_COMMAND,IDCANCEL,0);
     assert(!SettingsOpen() && closed==1);
+    SyncUpdates();
     assert(OpenLibrary(nullptr,file));
+    assert(!Checked(IDC_AUTO_UPDATE));
     assert(lib->Find(L":pendulum")==1 && lib->sort==1 && lib->Find(media)>=0);
     // Stress the full library without writing it to the user's catalogue.
     lib->sort=0;

@@ -33,4 +33,6 @@
 #define IDC_BATTERY 232
 #define IDC_REMEMBER 233
 #define IDC_RESET_SIZE 234
+#define IDC_AUTO_UPDATE 235
+#define IDC_UPDATE 236
 #define IDC_CARD 300

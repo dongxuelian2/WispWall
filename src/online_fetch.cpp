@@ -1,6 +1,6 @@
 #include "online_fetch.h"
 #include "source.h"
-#include <winhttp.h>
+#include "http.h"
 #include <shlobj.h>
 #include <shlwapi.h>
 #include <roapi.h>
@@ -40,41 +40,8 @@ struct ResponseBody {
     }
 };
 
-// No WinHTTP import or background service in the offline playback path.
-#define WINHTTP_CALLS(X) X(Open) X(Connect) X(OpenRequest) X(SetTimeouts) X(SetOption) \
-    X(SendRequest) X(ReceiveResponse) X(QueryHeaders) X(QueryOption) X(ReadData) X(CloseHandle)
-struct Http {
-#define FIELD(name) decltype(&WinHttp##name) name = nullptr;
-    WINHTTP_CALLS(FIELD)
-#undef FIELD
-    bool loaded = false;
-    void Load() {
-        auto dll = LoadLibraryExW(L"winhttp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!dll) return;
-#define LOAD(name) if (!(name = reinterpret_cast<decltype(name)>(GetProcAddress(dll,"WinHttp" #name)))) return;
-        WINHTTP_CALLS(LOAD)
-#undef LOAD
-        loaded = true;
-    }
-};
-#undef WINHTTP_CALLS
-// Use Windows one-time initialization instead of linking the C++ threading
-// runtime for one guarded local constructor in the portable build.
-BOOL CALLBACK LoadHttp(PINIT_ONCE,void* p,void**) {
-    static_cast<Http*>(p)->Load();
-    return TRUE;
-}
-Http& Network() {
-    static INIT_ONCE once=INIT_ONCE_STATIC_INIT;
-    static Http http{};
-    InitOnceExecuteOnce(&once,LoadHttp,&http,nullptr);
-    return http;
-}
-struct Handle {
-    HINTERNET handle;
-    ~Handle() { if (handle) Network().CloseHandle(handle); }
-    operator HINTERNET() const { return handle; }
-};
+using http::Handle;
+using http::Network;
 
 bool Transient(DWORD code) {
     return code==ERROR_WINHTTP_CANNOT_CONNECT || code==ERROR_WINHTTP_CONNECTION_ERROR ||
@@ -327,7 +294,7 @@ bool Job::Fetch() {
                 if (cancelled) return false;
                 net.CloseHandle(session);
             }
-            session.handle=net.Open(L"WispWall/0.2.0 (https://github.com/dongxuelian2/WispWall)",
+            session.handle=net.Open(http::agent,
                                     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0);
             if (!session || !net.SetTimeouts(session,7000,10000,10000,20000))
                 return Fail(L"无法连接网络",GetLastError());

@@ -667,7 +667,9 @@ void ShowSpace(HWND owner,RECT bounds) {
     else site->Layout();
 }
 void CloseSpace() { if (panel) DestroyWindow(panel); }
+bool SpaceDownloading() { return site && site->file; }
 #else
+bool SpaceDownloading() { return false; }
 void VisitSpace(const wchar_t*) {}
 void ShowSpace(HWND,RECT) { LeaveSpace(); }
 void LayoutSpace(RECT) {}
