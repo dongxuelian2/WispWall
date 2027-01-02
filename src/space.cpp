@@ -436,7 +436,7 @@ struct Site final : SPACE_EVENTS(BASE) ICoreWebView2ProcessFailedEventHandler {
             !(GetKeyState(VK_CONTROL)&0x8000) || (GetKeyState(VK_MENU)&0x8000) ||
             FAILED(e->get_VirtualKey(&key))) return S_OK;
         if (key==VK_TAB) key=(GetKeyState(VK_SHIFT)&0x8000) ? '1' : '3';
-        if (key<'1' || key>'3') return S_OK;
+        if (key<'1' || key>'4') return S_OK;
         e->put_Handled(TRUE);
         PostMessageW(window,tabKey,key-'1',0);
         return S_OK;
@@ -619,7 +619,7 @@ LRESULT CALLBACK SpaceProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         }
         return 0;
     case tabKey:
-        if (a<3) SwitchTab(int(a));
+        if (a<4) SwitchTab(int(a));
         return 0;
     case online::progress:
     case online::finished:

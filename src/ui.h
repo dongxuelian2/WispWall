@@ -21,6 +21,7 @@ void LeaveSpace(const wchar_t* query=nullptr);
 void ReturnToLibrary();
 void SwitchTab(int index);
 bool ImportOnline(const wchar_t* file);
+bool ImportCollection(const wchar_t* file,bool apply);
 bool FilterSettings(MSG* message);
 void CloseSettings();
 bool SettingsOpen();

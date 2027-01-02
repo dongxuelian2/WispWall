@@ -65,7 +65,7 @@ bool Valid(Kind kind, const wchar_t* path) {
                Same(ext,L".mkv") || Same(ext,L".avi") || Same(ext,L".wmv");
     case Kind::Animation: return Same(ext,L".gif") || Same(ext,L".webp");
     case Kind::Web: return Same(ext,L".htm") || Same(ext,L".html");
-    case Kind::Scene: return Same(ext,L".hlsl");
+    case Kind::Scene: return Same(ext,L".hlsl") || Same(ext,L".wwp");
     default: return false;
     }
 }
@@ -74,7 +74,7 @@ constexpr size_t pathCapacity = sizeof(Source::path) / sizeof(wchar_t);
 constexpr size_t configCapacity = 2048;
 using ConfigPath = wchar_t[configCapacity];
 
-bool Location(ConfigPath& path, const wchar_t* overridePath, bool create) {
+bool Location(ConfigPath& path, const wchar_t* overridePath, bool create, bool legacy = false) {
     if (overridePath) {
         if (!*overridePath) return false;
         const DWORD n = GetFullPathNameW(overridePath, DWORD(configCapacity), path, nullptr);
@@ -84,11 +84,12 @@ bool Location(ConfigPath& path, const wchar_t* overridePath, bool create) {
         FAILED(StringCchCatW(path, configCapacity, L"\\WispWall"))) return false;
     if (create && !CreateDirectoryW(path, nullptr) && GetLastError() != ERROR_ALREADY_EXISTS)
         return false;
-    return SUCCEEDED(StringCchCatW(path, configCapacity, L"\\library.v1"));
+    return SUCCEEDED(StringCchCatW(path, configCapacity, legacy ? L"\\library.v1" : L"\\library.v2"));
 }
 
-// UTF-16LE code units: "WL1", count, sort, [kind, NUL-terminated path]...,
+// UTF-16LE code units: "WL2", count, sort, [kind, NUL-terminated path]...,
 // then a 32-bit checksum for accidental corruption. No struct padding on disk.
+// Keep WL1 untouched for older builds that cannot validate external scenes.
 constexpr size_t header = 5, trailer = 2;
 constexpr size_t maxWords = header + Library::limit * (1 + pathCapacity) + trailer;
 DWORD Checksum(const wchar_t* data, size_t n) {
@@ -176,8 +177,16 @@ int Library::Restore() {
 bool Library::Load(const wchar_t* overridePath) {
     ConfigPath path;
     if (!Location(path, overridePath, false)) return false;
-    HANDLE file = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
-                              OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    auto open = [&] {
+        return CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                           OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    };
+    HANDLE file = open();
+    // Never overwrite the old catalogue, so a rollback can still use it.
+    if (file == INVALID_HANDLE_VALUE && !overridePath && GetLastError() == ERROR_FILE_NOT_FOUND) {
+        if (!Location(path, nullptr, false, true)) return false;
+        file = open();
+    }
     if (file == INVALID_HANDLE_VALUE) {
         const DWORD error = GetLastError();
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) return false;
@@ -196,7 +205,9 @@ bool Library::Load(const wchar_t* overridePath) {
     }
     const bool ok = data && ReadFile(file, data.get(), size.LowPart, &bytes, nullptr) && bytes == size.LowPart;
     CloseHandle(file);
-    if (!ok || std::wmemcmp(data.get(), L"WL1", 3) || data[3] > limit || data[4] > 2) return false;
+    if (!ok || data[3] > limit || data[4] > 2) return false;
+    const bool legacy = !std::wmemcmp(data.get(), L"WL1", 3);
+    if (!legacy && std::wmemcmp(data.get(), L"WL2", 3)) return false;
     const size_t end = bytes / 2 - trailer;
     if (Checksum(data.get(), end) != (DWORD(data[end]) | (DWORD(data[end + 1]) << 16))) return false;
 
@@ -208,17 +219,22 @@ bool Library::Load(const wchar_t* overridePath) {
         const Kind kind = Kind(data[offset++]);
         paths[i] = data.get() + offset;
         const auto nul = std::wmemchr(paths[i], 0, end - offset);
-        if (!nul || size_t(nul - paths[i]) >= pathCapacity || !Valid(kind, paths[i])) return false;
+        if (!nul || size_t(nul - paths[i]) >= pathCapacity) return false;
+        // A development build stored extra built-ins in WL2. Skip retired
+        // selectors without dropping the user's other entries or their order.
+        if (!Valid(kind,paths[i]) && (legacy || kind!=Kind::Scene || *paths[i]!=L':')) return false;
         for (int j = 0; j < i; ++j) if (Same(paths[i], paths[j])) return false;
         offset = size_t(nul - data.get()) + 1;
     }
     if (offset != end) return false;
-    count = data[3];
+    count = 0;
     sort = data[4];
     removedAt = -1;
-    for (int i = 0; i < count; ++i) {
-        items[i].kind = Kind(paths[i][-1]);
-        StringCchCopyW(items[i].path, pathCapacity, paths[i]);
+    for (int i = 0; i < data[3]; ++i) {
+        const auto kind = Kind(paths[i][-1]);
+        if (*paths[i]==L':' && !Valid(kind,paths[i])) continue;
+        items[count].kind = kind;
+        StringCchCopyW(items[count++].path, pathCapacity, paths[i]);
     }
     return true;
 }
@@ -234,7 +250,7 @@ bool Library::Save(const wchar_t* overridePath) const {
     }
     std::unique_ptr<wchar_t[]> data(new (std::nothrow) wchar_t[words]);
     if (!data) return false;
-    std::wmemcpy(data.get(), L"WL1", 3);
+    std::wmemcpy(data.get(), L"WL2", 3);
     data[3] = wchar_t(count);
     data[4] = wchar_t(sort);
     size_t offset = header;

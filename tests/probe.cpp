@@ -1,5 +1,6 @@
 // Standalone test host. Never sends commands to Explorer or changes wallpaper.
 #include "../src/web.cpp"
+#include "point_scene.h"
 #include <roapi.h>
 #include <cmath>
 #include <cstdio>
@@ -158,7 +159,7 @@ static Statistics pump(unsigned ms, const char* phase, bool playing = true) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 7 || FAILED(RoInitialize(RO_INIT_SINGLETHREADED))) return 2;
-    web = *argv[1] != ':';
+    web = *argv[1] != ':' && !point_scene::Is(argv[1]);
     const bool fluid = !wcscmp(argv[1],L":turbulence");
     Options options;
     if (!web || wcscmp(argv[2],L"default")) options.fps = _wtoi(argv[2]);

@@ -45,6 +45,32 @@ bool Run() {
     Library& a = *writer;
     Library& b = *reader;
     CHECK(a.Load(f.path) && a.count == 7 && a.sort == 0 && !a.CanUndo());
+    // A WL1 list must preserve the user's ordering and hidden defaults. A
+    // removed built-in from a development WL2 list must not wipe the rest.
+    for(bool legacy : {true,false}) {
+        wchar_t data[96]={L'W',L'L',legacy?L'1':L'2',wchar_t(legacy?2:3),2};
+        size_t n=5;
+        auto add=[&](const wchar_t* value) {
+            data[n++]=wchar_t(Kind::Scene);
+            size_t length=wcslen(value)+1;
+            std::wmemcpy(data+n,value,length);
+            n+=length;
+        };
+        add(L":sunset");
+        if(!legacy) add(L":retired");
+        add(L":matrix");
+        DWORD sum=2166136261u;
+        for(size_t i=0;i<n;++i) sum=(sum^data[i])*16777619u;
+        data[n++]=wchar_t(sum);
+        data[n++]=wchar_t(sum>>16);
+        HANDLE file=CreateFileW(f.path,GENERIC_WRITE,0,nullptr,CREATE_ALWAYS,0,nullptr);
+        CHECK(file!=INVALID_HANDLE_VALUE);
+        DWORD written;
+        bool ok=WriteFile(file,data,DWORD(n*2),&written,nullptr) && written==n*2;
+        CloseHandle(file);
+        CHECK(ok && b.Load(f.path) && b.count==2 && b.sort==2);
+        CHECK(b.Find(L":sunset")==0 && b.Find(L":matrix")==1 && b.Find(L":aurora")==-1);
+    }
     const wchar_t* initial[] = {L":pendulum", L":turbulence", L":elements",
                                 L":starlight", L":aurora", L":matrix", L":sunset"};
     for (int i = 0; i < 7; ++i) CHECK(a.Find(initial[i]) == i);
@@ -75,6 +101,9 @@ bool Run() {
     CHECK(a.Restore() == 1 && a.Find(initial[1]) == 6 && a.Restore() == 0);
     CHECK(a.Remove(6) && a.Restore() == 1 && !a.CanUndo());
 
+    CHECK(a.Add({Kind::Scene,L"C:\\Collection\\sample.wwp"})==7);
+    CHECK(a.Save(f.path) && b.Load(f.path) && b.Find(L"C:\\Collection\\sample.wwp")==7);
+    CHECK(a.Remove(7));
     Source missing{Kind::Video};
     CHECK(SUCCEEDED(StringCchPrintfW(missing.path, ARRAYSIZE(missing.path),
                                      L"%ls\\星空 2026\\夏夜.mp4", f.dir)));

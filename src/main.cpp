@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "coverage.h"
 #include "desktop.h"
+#include "collection.h"
 #include "login.h"
 #include "daily.h"
 #include "update.h"
@@ -67,13 +68,19 @@ struct Slot {
     Options options{0,0,0,false}; // inactive slots stay in zero-initialized storage
     HWND window = nullptr;
     Renderer* renderer = nullptr;
-    bool covered = false, playing = false;
+    bool covered = false, playing = false, acceptsMouse = false;
     LONGLONG mouseTime = 0;
 
     bool Active() const { return source.kind != Kind::None; }
-    bool Interactive() const {
-        return playing && (source.kind == Kind::Scene || source.kind == Kind::Pendulum ||
-                           source.kind == Kind::Web || source.kind == Kind::Elements);
+    bool Interactive() const { return playing && acceptsMouse; }
+    void Configure(const Source& src, const Options& settings) {
+        source = src;
+        options = settings;
+        // Classify once, outside the high-frequency raw mouse event path.
+        const bool passive = IsPointScene(src);
+        if (passive) options.audio = false;
+        acceptsMouse = !passive && (src.kind == Kind::Scene || src.kind == Kind::Pendulum ||
+                                    src.kind == Kind::Web || src.kind == Kind::Elements);
     }
     void Detach() {
         if (hovered == this) hovered = nullptr;
@@ -461,7 +468,7 @@ static bool RememberDesktop() {
 }
 bool RestartForUpdate(HANDLE executable) {
     if (shuttingDown || busy || choosing) return false;
-    if (OnlineDownloading() || SpaceDownloading())
+    if (OnlineDownloading() || SpaceDownloading() || CollectionDownloading())
         return Warn(L"有壁纸正在下载，请等下载完成后再更新。");
     update::Desktop desktop{};
     desktop.count=CaptureDesktop(desktop.rows);
@@ -521,12 +528,11 @@ static void RestoreDesktop(const login::Saved* rows,unsigned n,bool show=false) 
             if (lstrcmpiW(screens[j].device,r.device)) continue;
             Slot& slot=slots[j];
             StringCchCopyW(slot.device,ARRAYSIZE(slot.device),r.device);
-            slot.source=src;
-            slot.options={r.fps,r.scale,r.input,r.audio!=0};
+            slot.Configure(src,{r.fps,r.scale,r.input,r.audio!=0});
             global=r.global!=0;
         }
     }
-    if (show) { ShowSettings(control); SwitchTab(2); }
+    if (show) { ShowSettings(control); SwitchTab(3); }
     if (!Any() && !DailyEnabled()) { if (!SettingsOpen()) PostQuitMessage(0); return; }
     Watch();
     CheckDaily(false);
@@ -599,8 +605,7 @@ static bool ApplyResolved(unsigned monitor,const Source& src,const Options& opti
         }
         if (!slot) { busy = false; return choosing ? false : Warn(L"已达到显示器数量上限。"); }
         StringCchCopyW(slot->device,CCHDEVICENAME,screens[i].device);
-        slot->source = src;
-        slot->options = options;
+        slot->Configure(src,options);
     }
     global = globalPause;
     if (!choosing) manual = false;
@@ -835,7 +840,7 @@ void Menu() {
     if (id == 1) ShowSettings(control);
     if (id == 2) PausePlayback(!manual);
     if (id == 4) PostQuitMessage(0);
-    if (id == 5) { ShowSettings(control); SwitchTab(2); }
+    if (id == 5) { ShowSettings(control); SwitchTab(3); }
     if (id == 6 && !ShuffleNow(monitor))
         Tray(NIM_MODIFY,L"没有其他可用的下载壁纸。");
     if (id == 7 && !UndoShuffle(undoMonitor))

@@ -34,7 +34,7 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using online::Job;
 constexpr UINT failure=WM_APP+83, changeTab=WM_APP+84;
-constexpr WPARAM libraryAction=3, spaceAction=4;
+constexpr WPARAM libraryAction=4, spaceAction=5;
 constexpr UINT_PTR idleTimer=1;
 constexpr UINT idleMs=30000;
 // In-memory page model only. WebView2 and all decoded previews are discarded
@@ -227,7 +227,7 @@ struct Catalog final :
             !(GetKeyState(VK_CONTROL)&0x8000) || (GetKeyState(VK_MENU)&0x8000) ||
             FAILED(e->get_VirtualKey(&key))) return S_OK;
         if (key==VK_TAB) key=(GetKeyState(VK_SHIFT)&0x8000) ? '1' : '3';
-        if (key<'1' || key>'3') return S_OK;
+        if (key<'1' || key>'4') return S_OK;
         e->put_Handled(TRUE);
         PostMessageW(window,changeTab,key-'1',0);
         return S_OK;
@@ -303,7 +303,7 @@ struct Catalog final :
             PostMessageW(window,changeTab,spaceAction,0);
             return;
         }
-        if (!wcsncmp(msg,L"tab:",4) && msg[4]>=L'0' && msg[4]<=L'2' && !msg[5]) {
+        if (!wcsncmp(msg,L"tab:",4) && msg[4]>=L'0' && msg[4]<=L'3' && !msg[5]) {
             PostMessageW(window,changeTab,msg[4]-L'0',0);
             return;
         }
@@ -404,7 +404,7 @@ LRESULT CALLBACK OnlineProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         if (!c || !(GetWindowLongPtrW(w,GWL_STYLE)&WS_VISIBLE)) return 0;
         if (a==libraryAction) ReturnToLibrary();
         else if (a==spaceAction) OpenSpace();
-        else if (a<3) SwitchTab(static_cast<int>(a));
+        else if (a<4) SwitchTab(static_cast<int>(a));
         return 0;
     case failure:
         ReleasePanel(w);

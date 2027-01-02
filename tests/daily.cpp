@@ -113,7 +113,7 @@ void Selection() {
     auto any=[](const Source&) { return true; };
     assert(!pool.Pick(17,any)); // no fallback to presets, manual imports or files outside the catalog
     for (auto& item : {a,b,c}) assert(library->Add(item)>=0);
-    auto db=Entry(folder,L"library.v1",Kind::None);
+    auto db=Entry(folder,L"library.v2",Kind::None);
     assert(library->Save(db.path));
     library=std::make_unique<Library>();
     assert(library->Load(db.path));

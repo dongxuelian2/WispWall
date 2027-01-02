@@ -1,6 +1,7 @@
 #include "renderer.h"
 #include "frame_timer.h"
 #include "particles.h"
+#include "point_scene.h"
 #include "fluid.h"
 #include "classic.h"
 
@@ -200,6 +201,7 @@ class Scene final : public Renderer {
     ComPtr<ID3D11RenderTargetView> target;
     Loopback audio;
     fluid::Solver fluid;
+    point_scene::Cloud cloud;
 
     double Now() const {
         LARGE_INTEGER counter;
@@ -223,6 +225,7 @@ class Scene final : public Renderer {
         height = h;
         D3D11_VIEWPORT viewport = {0, 0, float(w), float(h), 0, 1};
         context->RSSetViewports(1, &viewport);
+        if (cloud.Active()) cloud.Bind(context.Get(),w,h);
         if (turbulence) fluid.Size(context.Get(),w,h);
         return S_OK;
     }
@@ -235,6 +238,8 @@ class Scene final : public Renderer {
         if (target) {
             if (turbulence) {
                 TRY(fluid.Draw(device.Get(),context.Get(),target.Get(),elapsed,audio.Level()));
+            } else if (cloud.Active()) {
+                cloud.Draw(context.Get(),target.Get(),stats.seconds + cloud.StartPhase());
             } else {
                 const Constants data{float(width), float(height), float(stats.seconds), audio.Level(),
                                      cursorX * width, cursorY * height, {}};
@@ -291,11 +296,12 @@ public:
         ComPtr<ID3DBlob> vs, ps;
         starlight = lstrcmpiW(path, L":starlight") == 0;
         turbulence = lstrcmpiW(path, L":turbulence") == 0;
+        const bool pointScene = point_scene::Is(path);
         if (starlight) {
             constexpr SIZE_T length = sizeof(particles::shader)-1;
             TRY(Compile(compile, particles::shader, length, "vs_4_0", &vs, "VS"));
             TRY(Compile(compile, particles::shader, length, "ps_4_0", &ps, "PS"));
-        } else {
+        } else if (!pointScene) {
             TRY(Compile(compile, triangle, sizeof(triangle)-1, "vs_4_0", &vs));
             if (!turbulence) TRY(PixelShader(compile, path, &ps));
         }
@@ -318,6 +324,11 @@ public:
         desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
         TRY(create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, D3D11_CREATE_DEVICE_SINGLETHREADED,
                    nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &device, nullptr, &context));
+        if (pointScene) {
+            options.audio = false;
+            TRY(cloud.Open(device.Get(),compile,path));
+            return Size();
+        }
         TRY(device->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &vertex));
         if (turbulence) TRY(fluid.Open(device.Get(),compile));
         else TRY(device->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &pixel));

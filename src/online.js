@@ -710,7 +710,7 @@ window.searchAlternative = value => {
   load(1);
 };
 document.addEventListener('keydown',e => {
-  if (e.ctrlKey && !e.altKey && (e.key==='Tab' || /^[123]$/.test(e.key))) {
+  if (e.ctrlKey && !e.altKey && (e.key==='Tab' || /^[1234]$/.test(e.key))) {
     e.preventDefault();
     send('tab:' + (e.key==='Tab' ? (e.shiftKey ? 0 : 2) : Number(e.key)-1));
     return;

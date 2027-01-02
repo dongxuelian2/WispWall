@@ -5,9 +5,15 @@
 #include <cassert>
 #include <windows.h>
 static int UpdatePrompt(HWND,const wchar_t*,const wchar_t*,UINT);
+static bool ctrlDown,shiftDown;
+static SHORT TestKeyState(int key){
+    return ((key==VK_CONTROL && ctrlDown) || (key==VK_SHIFT && shiftDown))?SHORT(0x8000):0;
+}
+#define GetKeyState TestKeyState
 #define MessageBoxW UpdatePrompt
 #include "../src/ui.cpp"
 #undef MessageBoxW
+#undef GetKeyState
 
 namespace update {
 Status status{State::Idle,true,{}};
@@ -24,7 +30,14 @@ void Check(){++checks;status.state=State::Checking;SyncUpdates();}
 void Install(){++installs;status.state=State::Downloading;SyncUpdates();}
 }
 static int promptResult=IDCANCEL,prompts=0;
+static bool downloading,collectionVisible;
+static int collectionLayouts,closePrompts,collectionCloses;
 static int UpdatePrompt(HWND owner,const wchar_t* text,const wchar_t*,UINT flags) {
+    if(downloading) {
+        assert(owner==dialog && wcsstr(text,L"取消下载") && (flags&MB_DEFMASK)==MB_DEFBUTTON2);
+        ++closePrompts;
+        return IDCANCEL;
+    }
     assert(owner==dialog && wcsstr(text,L"v1.2.3") && wcsstr(text,L"重启"));
     assert((flags&MB_TYPEMASK)==MB_OKCANCEL && (flags&MB_DEFMASK)==MB_DEFBUTTON2);
     ++prompts;
@@ -70,6 +83,19 @@ void LayoutOnline(RECT){}
 void HideOnline(){}
 void CloseOnline(){}
 HWND OnlineWindow(){return nullptr;}
+bool CollectionDownloading(){return downloading;}
+void LayoutCollection(RECT r){
+    RECT expected=WebBounds();
+    assert(collectionVisible && tab==Collection && EqualRect(&r,&expected));
+    ++collectionLayouts;
+}
+void ShowCollection(HWND owner,RECT r){
+    assert(owner==dialog && !collectionVisible);
+    collectionVisible=true;
+    LayoutCollection(r);
+}
+void HideCollection(){assert(collectionVisible);collectionVisible=false;}
+void CloseCollection(){collectionVisible=false;++collectionCloses;}
 void ShowSpace(HWND owner,RECT){assert(owner==dialog);inSpace=true;}
 void LayoutSpace(RECT){}
 void CloseSpace(){inSpace=false;}
@@ -115,6 +141,10 @@ static void Resize(int width,int height) {
     assert(gridLeft>=22 && gridLeft+(columns-1)*strideX+cardW<=split-22);
     assert(abs((cardW-12)*9-(cardH-45)*16)<=8);
     assert(scrollTop>=0 && scrollTop<=MaxScroll());
+    assert(navLeft[Preferences]+navWidth[Preferences]<searchX && searchW>=100);
+    wchar_t caption[16];
+    GetDlgItemTextW(dialog,IDC_COLLECTION,caption,ARRAYSIZE(caption));
+    assert(!wcscmp(caption,totalWidth<870?L"合集":L"壁纸合集"));
     for(int c=0;c<slots;++c) {
         int top=CardTop(c),bottom=top+Scale(cardH);
         bool shown=tab==Local && At(c)>=0 && top<Scale(gridBottom) && bottom>Scale(gridTop);
@@ -241,6 +271,68 @@ static void CheckScrollFrames() {
     ReleaseDC(dialog,dc);
     ShowWindow(dialog,SW_HIDE);
 }
+static void CheckCollection(const wchar_t* base) {
+    auto shortcut=[](WPARAM key,PageId page,bool shift=false) {
+        MSG msg{};
+        msg.hwnd=Item(navIds[tab]);msg.message=WM_KEYDOWN;msg.wParam=key;
+        ctrlDown=true;shiftDown=shift;
+        assert(FilterSettings(&msg) && tab==page && collectionVisible==(page==Collection));
+        ctrlDown=shiftDown=false;
+    };
+    Send(IDC_COLLECTION,BM_CLICK);
+    assert(collectionVisible && tab==Collection && !Shown(IDC_SEARCH) && !Shown(IDC_CARD));
+    int layouts=collectionLayouts;
+    Resize(minWidth,minHeight);
+    Resize(defaultWidth,defaultHeight);
+    assert(collectionLayouts>layouts);
+    shortcut('4',Preferences);
+    Send(IDC_BACK,BM_CLICK);
+    assert(tab==Collection && collectionVisible);
+    shortcut('1',Local);
+    shortcut(VK_TAB,Preferences,true);
+    shortcut(VK_TAB,Local);
+    shortcut('2',Online);
+    shortcut('3',Collection);
+    downloading=true;
+    SendMessageW(dialog,WM_CLOSE,0,0);
+    assert(closePrompts==1 && SettingsOpen());
+    downloading=false;
+    SendMessageW(dialog,WM_COMMAND,IDCANCEL,0);
+    assert(tab==Local && !collectionVisible);
+
+    wchar_t file[MAX_PATH];
+    assert(SUCCEEDED(StringCchPrintfW(file,MAX_PATH,L"%ls.hlsl",base)));
+    HANDLE out=CreateFileW(file,GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    assert(out!=INVALID_HANDLE_VALUE);
+    DWORD bytes;
+    assert(WriteFile(out,"void main(){}",13,&bytes,nullptr) && bytes==13);
+    CloseHandle(out);
+    int count=lib->count,before=applied;
+    SetDlgItemTextW(dialog,IDC_SEARCH,L"周期表");
+    int previous=selected;
+    assert(ImportCollection(file,false) && tab==Local && selected==previous && filtered==1);
+    assert(lib->count==count+1 && lib->Find(file)>=0 && applied==before);
+    SwitchTab(Collection);
+    assert(!ImportCollection(base,false));
+    assert(ImportCollection(file,false) && selected==lib->Find(file) && applied==before);
+    expectedMonitor=MonitorChoice();
+    allowApply=true;
+    assert(ImportCollection(file,true) && applied==before+1 && chosen.kind==Kind::Scene);
+    assert(lib->count==count+1 && tab==Collection && action==Action::Applied);
+    assert(DeleteFileW(file));
+    ReturnToLibrary();
+    // The catalogue keeps disconnected assets. UI options should still
+    // reflect the file type, even without a renderer or a thumbnail.
+    Source points{Kind::Scene};
+    assert(SUCCEEDED(StringCchPrintfW(points.path,ARRAYSIZE(points.path),L"%ls.wwp",base)));
+    int index=lib->Add(points);
+    assert(index>=0);
+    Rebuild(index);
+    assert(IsWindowEnabled(Item(IDC_FPS)) && IsWindowEnabled(Item(IDC_SCALE)));
+    assert(!IsWindowEnabled(Item(IDC_INPUT)) && !IsWindowEnabled(Item(IDC_AUDIO)));
+    Select(lib->Find(file));
+    assert(IsWindowEnabled(Item(IDC_INPUT)) && IsWindowEnabled(Item(IDC_AUDIO)));
+}
 int main() {
     assert(SUCCEEDED(CoInitialize(nullptr)));
     wchar_t title[260];
@@ -252,7 +344,7 @@ int main() {
     assert(DeleteFileW(file));
     assert(OpenLibrary(nullptr,file));
     assert(!IsWindowVisible(dialog));
-    assert(Shown(IDC_LOCAL) && Shown(IDC_ONLINE) && Shown(IDC_PREFERENCES));
+    assert(Shown(IDC_LOCAL) && Shown(IDC_ONLINE) && Shown(IDC_COLLECTION) && Shown(IDC_PREFERENCES));
     assert(!Shown(IDC_STARTUP) && !Shown(IDC_GLOBAL) && !Shown(IDC_AUDIO) && !Shown(IDC_FPS));
     assert(!Item(IDC_PLAY_PAUSE) && !Shown(IDC_DAILY) && !Shown(IDC_BATTERY));
     assert(!Shown(IDC_AUTO_UPDATE) && !Shown(IDC_UPDATE));
@@ -456,6 +548,7 @@ int main() {
     assert(OpenLibrary(nullptr,file));
     assert(!Checked(IDC_AUTO_UPDATE));
     assert(lib->Find(L":pendulum")==1 && lib->sort==1 && lib->Find(media)>=0);
+    CheckCollection(file);
     // Stress the full library without writing it to the user's catalogue.
     lib->sort=0;
     for(int i=lib->count;i<Library::limit;++i) {
@@ -489,6 +582,7 @@ int main() {
     SetDlgItemTextW(dialog,IDC_SEARCH,L"周期表");
     assert(!scrollTop && !MaxScroll() && filtered==1 && Shown(IDC_CARD));
     CloseSettings();
+    assert(!collectionVisible && collectionCloses==2 && !ImportCollection(media,false));
     assert(!ImportOnline(media));
     assert(DeleteFileW(media));
     assert(DeleteFileW(file));

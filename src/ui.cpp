@@ -1,6 +1,7 @@
 #include "ui.h"
 #include "resource.h"
 #include "library.h"
+#include "collection.h"
 #include "update.h"
 #include <commctrl.h>
 #include <commdlg.h>
@@ -38,6 +39,7 @@ const Builtin* Built(const Source& s) {
 }
 const wchar_t* Type(const Source& s) {
     if(s.path[0]==L':') return L"内置";
+    if(IsPointScene(s)) return L"粒子";
     switch(s.kind) {
     case Kind::Video:return L"视频";
     case Kind::Image:return L"图片";
@@ -58,10 +60,11 @@ void Title(const Source& s,wchar_t (&name)[260]) {
     }
 }
 HWND dialog;
-enum PageId { Local, Online, Preferences };
+enum PageId { Local, Online, Collection, Preferences };
 PageId tab=Local, backTab=Local;
-constexpr int navIds[]={IDC_LOCAL,IDC_ONLINE,IDC_PREFERENCES};
-int navLeft[]={16,112,208}, navWidth[]={96,96,72};
+constexpr int navIds[]={IDC_LOCAL,IDC_ONLINE,IDC_COLLECTION,IDC_PREFERENCES};
+constexpr int tabCount=ARRAYSIZE(navIds);
+int navLeft[tabCount]{},navWidth[tabCount]{};
 int searchX,searchW,visibleSlots;
 bool arranging,ready,openMaximized,rememberSize;
 enum class Action { Ready, Applying, Applied, Failed, Cancelling };
@@ -131,6 +134,12 @@ int Scale(int x) {return MulDiv(x,dpi,96);}
 RECT Box(int x,int y,int w,int h) {return {Scale(x),Scale(y),Scale(x+w),Scale(y+h)};}
 HWND Item(int id){return GetDlgItem(dialog,id);}
 RECT WebBounds(){RECT r{};GetClientRect(dialog,&r);r.top=Scale(headerHeight);return r;}
+void LayoutPage() {
+    if(tab==Collection) LayoutCollection(WebBounds());
+    else if(tab==Online) {
+        if(viewingSpace) LayoutSpace(WebBounds()); else LayoutOnline(WebBounds());
+    }
+}
 bool Checked(int id){return IsDlgButtonChecked(dialog,id)==BST_CHECKED;}
 void RefreshSwitches(bool animate=false) {
     for(int i=0;i<switchCount;++i) {
@@ -220,14 +229,17 @@ HBITMAP LoadCover(const Source& s,Thumbnail& t) {
         if(!GetModuleFileNameW(nullptr,exe,ARRAYSIZE(exe)) || !PathRemoveFileSpecW(exe)) return nullptr;
         StringCchPrintfW(path,ARRAYSIZE(path),L"%ls\\examples\\covers\\%ls.jpg",exe,b->key+1);
     } else {
-        if(s.kind!=Kind::Image && s.kind!=Kind::Animation && s.kind!=Kind::Video) return nullptr;
+        if(s.kind!=Kind::Scene && s.kind!=Kind::Image && s.kind!=Kind::Animation && s.kind!=Kind::Video) return nullptr;
         Source check;
         if(ResolveSource(s.path,check) || check.kind!=s.kind) return nullptr;
-        if(s.kind==Kind::Video) {
-            VideoInfo(s.path,t);
+        if(s.kind==Kind::Video || s.kind==Kind::Scene) {
+            if(s.kind==Kind::Video) VideoInfo(s.path,t);
             StringCchPrintfW(path,ARRAYSIZE(path),L"%ls.jpg",s.path);
         }
-        if(!*path || ResolveSource(path,check)) StringCchCopyW(path,ARRAYSIZE(path),s.path);
+        if(!*path || ResolveSource(path,check)) {
+            if(s.kind==Kind::Scene) return nullptr;
+            StringCchCopyW(path,ARRAYSIZE(path),s.path);
+        }
     }
     IShellItemImageFactory* factory=nullptr;
     HBITMAP cover=nullptr;
@@ -276,8 +288,10 @@ void Notify(const wchar_t* s=L"") {
     StringCchCopyW(notice,ARRAYSIZE(notice),s);
     InvalidateRect(dialog,nullptr,FALSE);
 }
-void Save() {
-    if(readOnly || !lib->Save(catalogFile)) Notify(L"库保存失败，本次变动暂时只在窗口内有效。");
+bool Save() {
+    if(!readOnly && lib->Save(catalogFile)) return true;
+    Notify(L"库保存失败，本次变动暂时只在窗口内有效。");
+    return false;
 }
 bool Scene(Kind kind){return kind==Kind::Scene || kind==Kind::Pendulum;}
 bool Interactive(Kind kind){return Scene(kind) || kind==Kind::Elements || kind==Kind::Web;}
@@ -363,7 +377,7 @@ void PaintSettings(HDC dc) {
         Text(dc,ranges[i],Box(y+p.col*i,p.fields+36,p.col-6,22),Caption,muted);
     }
     Fill(dc,Box(y,p.sound-32,w,1),faint);
-    Text(dc,L"随系统声音律动",Box(y,p.sound-24,w-60,26),Bold,kind==Kind::Scene?ink:muted);
+    Text(dc,L"随系统声音律动",Box(y,p.sound-24,w-60,26),Bold,IsWindowEnabled(Item(IDC_AUDIO))?ink:muted);
     Text(dc,L"适用于支持音频响应的实时场景",Box(y,p.sound+3,w-60,22),Caption,muted);
     Fill(dc,Box(y,p.restore-28,w,1),faint);
     Text(dc,L"内置壁纸",Box(y,p.restore-14,w-118,28),Bold);
@@ -387,8 +401,9 @@ void Paint(HDC dc) {
         Round(dc,lens,white,5);
         for(int n=0;n<6;++n) Fill(dc,Box(searchX+22+n,31+n,2,2),muted);
     }
-    if(tab==Online) {
-        Text(dc,L"正在打开在线壁纸…",WebBounds(),Normal,muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+    if(tab==Online || tab==Collection) {
+        Text(dc,tab==Online?L"正在打开在线壁纸…":L"正在打开壁纸合集…",
+             WebBounds(),Normal,muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
         return;
     }
     if(tab==Preferences) {PaintSettings(dc);return;}
@@ -414,6 +429,7 @@ void Paint(HDC dc) {
             s.kind==Kind::Web ? L"网页自主管理动画帧率。请仅应用来自可信来源的网页。" :
             s.kind==Kind::Animation ? L"按原始帧延时循环。暂停时保留播放位置。" :
             s.kind==Kind::Image ? L"应用后更改 Windows 静态背景，无需后台渲染。" :
+            IsPointScene(s) ? L"显卡实时绘制粒子。可调整帧率和渲染比例，完全遮挡后自动暂停。" :
             L"使用显卡实时渲染。请仅加载可信着色器。";
         Text(dc,hint,Box(x,d.title+37,w,y-d.title-44),Normal,muted,DT_WORDBREAK|DT_END_ELLIPSIS);
         auto& t=thumbs[selected];
@@ -444,7 +460,8 @@ void Paint(HDC dc) {
             };
             if(IsWindowEnabled(Item(IDC_FPS))) stat(0,L"帧率上限",IDC_FPS,L" FPS");
             if(IsWindowEnabled(Item(IDC_SCALE))) stat(1,L"渲染比例",IDC_SCALE,L"%");
-            stat(Scene(s.kind)?2:s.kind==Kind::Elements?1:0,L"鼠标频率",IDC_INPUT,L" Hz");
+            if(IsWindowEnabled(Item(IDC_INPUT)))
+                stat(Scene(s.kind)?2:s.kind==Kind::Elements?1:0,L"鼠标频率",IDC_INPUT,L" Hz");
         } else {
             Text(dc,Type(s),Box(x,y+39,w,24),Caption,muted);
             Text(dc,PathFindFileNameW(s.path),Box(x,y+61,w,28),Normal);
@@ -487,7 +504,7 @@ void Button(const DRAWITEMSTRUCT& item,HDC dc) {
     if(id>=IDC_CARD && id<IDC_CARD+slots) r.bottom=Scale(cardH);
     bool pressed=item.itemState&ODS_SELECTED,enabled=!(item.itemState&ODS_DISABLED);
     bool hover=id==hot;
-    const bool nav=id==IDC_LOCAL || id==IDC_ONLINE || id==IDC_PREFERENCES;
+    const bool nav=std::find(navIds,navIds+tabCount,id)!=navIds+tabCount;
     Fill(dc,r,(nav || id==IDOK || id==IDC_DEFAULTS || id==IDC_RESTORE || id==IDC_REVERT_START ||
                id==IDC_SHUFFLE || id==IDC_PREVIOUS || id==IDC_RESET_SIZE || id==IDC_UPDATE ||
                id==IDC_BROWSE || id==IDC_TUNE) ? white : paper);
@@ -501,7 +518,7 @@ void Button(const DRAWITEMSTRUCT& item,HDC dc) {
             Round(dc,fill,pressed?RGB(230,232,252):paper,8);
         }
         Text(dc,title,r,activeTab?Bold:Normal,activeTab?accent:hover?ink:muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-        if(id==IDC_PREFERENCES && HasUpdate()) Round(dc,Box(navWidth[2]/2+17,8,7,7),active,4);
+        if(id==IDC_PREFERENCES && HasUpdate()) Round(dc,Box(navWidth[Preferences]/2+17,8,7,7),active,4);
         if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) DrawFocusRect(dc,&r);
         return;
     }
@@ -670,12 +687,13 @@ void Select(int index) {
     scrollTop=Reveal(p);
     selected=p<0 ? -1:order[p];
     auto kind=SelectedKind();
-    const bool enabled[]={Scene(kind)||kind==Kind::Elements,Scene(kind),Interactive(kind)};
+    const bool passive=selected>=0 && IsPointScene(lib->items[selected]);
+    const bool enabled[]={Scene(kind)||kind==Kind::Elements,Scene(kind),Interactive(kind)&&!passive};
     for(int i=0;i<3;++i) {
         Enable(IDC_FPS+i,enabled[i]);
         Enable(IDC_FPS_SPIN+i,enabled[i]);
     }
-    Enable(IDC_AUDIO,kind==Kind::Scene);
+    Enable(IDC_AUDIO,kind==Kind::Scene && !passive);
     Enable(IDC_APPLY_OPTIONS,selected>=0 && Interactive(kind));
     ShowWindow(Item(IDC_TUNE),tab==Local && Interactive(kind)?SW_SHOWNA:SW_HIDE);
     SetAction(selected>=0 && !lstrcmpiW(current,lib->items[selected].path)?Action::Applied:Action::Ready);
@@ -841,7 +859,7 @@ void Browse() {
     box.lpstrTitle=L"添加本地壁纸或壁纸包清单";
     box.lpstrFilter=
         L"支持的壁纸文件\0*.jpg;*.jpeg;*.bmp;*.png;*.mp4;*.mov;*.m4v;*.mkv;*.avi;*.wmv;*.webm;"
-        L"*.gif;*.webp;*.html;*.htm;*.hlsl;project.json;wispwall.json\0所有文件\0*.*\0";
+        L"*.gif;*.webp;*.html;*.htm;*.hlsl;*.wwp;project.json;wispwall.json\0所有文件\0*.*\0";
     box.lpstrFile=files;
     box.nMaxFile=32768;
     box.Flags=OFN_FILEMUSTEXIST|OFN_NOCHANGEDIR|OFN_DONTADDTORECENT|OFN_NODEREFERENCELINKS|
@@ -1155,7 +1173,7 @@ void StepChrome() {
         active=scroll.since!=0;
     }
     if(marker.Step(now)) {
-        RECT r=Box(0,54,287,6);
+        RECT r=Box(0,54,navLeft[Preferences]+navWidth[Preferences],6);
         InvalidateRect(dialog,&r,FALSE);
         active|=marker.since!=0;
     }
@@ -1264,17 +1282,19 @@ void Arrange(bool rebuild=false) {
     int addW=compact?86:112,addX=totalWidth-20-addW;
     int monitorW=compact?154:202,monitorX=addX-12-monitorW;
     int sortW=compact?112:132,sortX=monitorX-(compact?10:20)-sortW;
-    navLeft[0]=narrow?8:16;
-    navWidth[0]=navWidth[1]=narrow?68:96;
-    navWidth[2]=narrow?60:72;
-    navLeft[1]=navLeft[0]+navWidth[0];navLeft[2]=navLeft[1]+navWidth[1];
+    navLeft[Local]=narrow?8:16;
+    navWidth[Local]=navWidth[Online]=navWidth[Collection]=narrow?54:totalWidth<1060?82:96;
+    navWidth[Preferences]=narrow?58:64;
+    for(int i=1;i<tabCount;++i) navLeft[i]=navLeft[i-1]+navWidth[i-1];
     marker.Set(float(navLeft[tab]+navWidth[tab]/2),false);
-    searchX=navLeft[2]+navWidth[2]+(narrow?8:17);
+    searchX=navLeft[Preferences]+navWidth[Preferences]+(narrow?8:17);
     int lastSearchW=searchW;
     searchW=std::min(430,sortX-searchX-13);
     searchX=sortX-searchW-13;
-    const wchar_t* tabs[]={narrow?L"本地":L"本地壁纸",narrow?L"在线":L"在线壁纸",L"设置"};
-    for(int i=0;i<3;++i) {
+    const wchar_t* tabs[]={narrow?L"本地":L"本地壁纸",narrow?L"在线":L"在线壁纸",
+                           narrow?L"合集":L"壁纸合集",L"设置"};
+    static_assert(ARRAYSIZE(tabs)==tabCount);
+    for(int i=0;i<tabCount;++i) {
         button(navIds[i],tabs[i],navLeft[i],6,navWidth[i],46);
         if(rebuild || GetWindowTextLengthW(Item(navIds[i]))!=int(wcslen(tabs[i])))
             SetWindowTextW(Item(navIds[i]),tabs[i]);
@@ -1343,9 +1363,7 @@ void Arrange(bool rebuild=false) {
         RefreshGrid();
         if(tab==Local && focus>=IDC_CARD && focus<IDC_CARD+Library::limit) FocusSelection();
     }
-    if(tab==Online) {
-        if(viewingSpace) LayoutSpace(WebBounds()); else LayoutOnline(WebBounds());
-    }
+    LayoutPage();
     for(auto font:old) if(font) DeleteObject(font);
     RedrawWindow(dialog,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
     arranging=false;
@@ -1434,10 +1452,7 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         if(ready && a!=SIZE_MINIMIZED) Arrange();
         break;
     case WM_MOVE:
-        if(ready && !arranging && tab==Online) {
-            if(viewingSpace) LayoutSpace(WebBounds());
-            else LayoutOnline(WebBounds());
-        }
+        if(ready && !arranging) LayoutPage();
         break;
     case syncMessage:
         FinishDrag();
@@ -1497,6 +1512,7 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         KillTimer(w,chromeTimer);
         CloseSpace();
         CloseOnline();
+        CloseCollection();
         break;
     case WM_LBUTTONDOWN:
         if(tab==Local && !drag.ghost && MaxScroll()) {
@@ -1558,12 +1574,13 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         else if(id==IDCANCEL || id==IDC_BACK) {
             if(tab==Preferences) SwitchTab(backTab);
             else if(viewingSpace) LeaveSpace();
-            else if(tab==Online) SwitchTab(Local);
-            else CloseSettings();
+            else if(tab==Online || tab==Collection) SwitchTab(Local);
+            else SendMessageW(w,WM_CLOSE,0,0);
         }
         else if(id==IDC_BROWSE) Browse();
         else if(id==IDC_LOCAL) SwitchTab(Local);
         else if(id==IDC_ONLINE) { if(viewingSpace) LeaveSpace(); else SwitchTab(Online); }
+        else if(id==IDC_COLLECTION) SwitchTab(Collection);
         else if(id==IDC_PREFERENCES || id==IDC_TUNE) SwitchTab(Preferences);
         else if(id==IDC_APPLY_OPTIONS && tab==Preferences) {
             if(Apply()) SwitchTab(Local);
@@ -1637,7 +1654,12 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         } else return FALSE;
         return TRUE;
     }
-    case WM_CLOSE:CloseSettings();return TRUE;
+    case WM_CLOSE:
+        if(!CollectionDownloading() ||
+           MessageBoxW(w,L"壁纸合集仍在下载。关闭壁纸库会取消下载，确定关闭吗？",
+                       L"WispWall",MB_OKCANCEL|MB_ICONQUESTION|MB_DEFBUTTON2)==IDOK)
+            CloseSettings();
+        return TRUE;
     case WM_NCDESTROY:
         for(auto& font:fonts) {if(font) DeleteObject(font);font=nullptr;}
         ClearCovers();delete lib;lib=nullptr;dialog=nullptr;SettingsClosed();break;
@@ -1682,7 +1704,7 @@ void SyncPlayback() {
     InvalidateRect(dialog,&r,FALSE);
 }
 void SwitchTab(int index) {
-    if(!dialog || index<0 || index>2 || int(tab)==index) return;
+    if(!dialog || index<0 || index>=tabCount || int(tab)==index) return;
     FinishDrag();
     scroll.since=0;
     if(barGrab>=0) ReleaseCapture();
@@ -1692,7 +1714,7 @@ void SwitchTab(int index) {
         if(viewingSpace) CloseSpace();
         viewingSpace=false;
         HideOnline();
-    }
+    } else if(tab==Collection) HideCollection();
     if(index==Preferences) backTab=tab;
     tab=static_cast<PageId>(index);
     marker.Set(float(navLeft[index]+navWidth[index]/2),AnimateUI());
@@ -1707,6 +1729,9 @@ void SwitchTab(int index) {
     } else if(tab==Local) {
         SyncPlayback();
         FocusSelection();
+    } else if(tab==Collection) {
+        SetFocus(Item(IDC_COLLECTION));
+        ShowCollection(dialog,WebBounds());
     } else ShowOnline(dialog,WebBounds());
     Notify();
 }
@@ -1732,6 +1757,26 @@ bool ImportOnline(const wchar_t* file) {
     Import imp;
     imp.Add(file);
     return imp.Finish(true);
+}
+bool ImportCollection(const wchar_t* file,bool apply) {
+    if(!dialog || !ready || !file || !*file) return false;
+    FinishDrag();
+    Import imp;
+    imp.Add(file);
+    if(imp.last<0) return false; // The collection page reports installation errors.
+    // Reinstalling can restore a missing sidecar cover.
+    thumbs[imp.last].Reset();
+    if(apply || tab==Collection) {
+        ClearSearch();
+        Rebuild(imp.last);
+    } else {
+        // A download can finish after the user starts browsing elsewhere.
+        const int top=scrollTop;
+        Rebuild(selected);
+        if(tab==Local) ScrollTo(top);
+    }
+    if(imp.oldCount!=lib->count && !Save()) return false;
+    return !apply || Apply();
 }
 void ShowSettings(HWND owner) {
     if(!dialog && !OpenLibrary(owner)) {
@@ -1769,10 +1814,19 @@ bool FilterSettings(MSG* m) {
             if(k==VK_ESCAPE) FinishDrag();
             return true;
         }
-        if(ctrl && k>='1' && k<='3') {SwitchTab(int(k-'1'));return true;}
-        if(ctrl && k==VK_TAB) {SwitchTab((int(tab)+((GetKeyState(VK_SHIFT)&0x8000)?2:1))%3);return true;}
+        if(ctrl && k>='1' && k<'1'+tabCount) {SwitchTab(int(k-'1'));return true;}
+        if(ctrl && k==VK_TAB) {
+            int step=(GetKeyState(VK_SHIFT)&0x8000)?tabCount-1:1;
+            SwitchTab((int(tab)+step)%tabCount);
+            return true;
+        }
         if(ctrl && k=='F' && tab==Local) {SetFocus(Item(IDC_SEARCH));Send(IDC_SEARCH,EM_SETSEL,0,-1);return true;}
         if(ctrl && k=='O') {Browse();return true;}
+        if(tab==Collection && k==VK_RETURN && IsChild(dialog,m->hwnd) &&
+           GetParent(m->hwnd)!=dialog && (GetWindowLongW(m->hwnd,GWL_STYLE)&BS_TYPEMASK)==BS_OWNERDRAW) {
+            SendMessageW(m->hwnd,BM_CLICK,0,0);
+            return true;
+        }
         if(tab!=Local) return IsDialogMessageW(dialog,m)!=FALSE;
         if(k==VK_ESCAPE && GetWindowTextLengthW(Item(IDC_SEARCH))) {ClearSearch();Rebuild(selected);return true;}
         if(id!=IDC_SEARCH && (id<IDC_FPS || id>IDC_INPUT) && ctrl && k=='Z') {Undo();return true;}

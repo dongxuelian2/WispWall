@@ -1,4 +1,5 @@
 #include "source.h"
+#include "point_scene.h"
 
 #include <windows.h>
 #include <roapi.h>
@@ -108,10 +109,19 @@ const wchar_t* Asset(Source& source, Kind expected = Kind::None) {
     if (Same(ext, L".pkg") || Same(name, L"scene.json")) return BadScene;
     if (Same(ext, L".exe") || Same(ext, L".dll") || Same(ext, L".bat") || Same(ext, L".cmd") ||
         Same(ext, L".lnk") || Same(ext, L".ps1") || Same(ext, L".msi")) return BadType;
-    BYTE data[4096];
-    DWORD n = 0;
-    if (!InputFile(source.path).Read(data, sizeof(data), n)) return L"无法读取壁纸文件，或文件为空。";
-    const Kind kind = Identify(ext, data, n);
+    InputFile file(source.path);
+    Kind kind;
+    if (point_scene::Is(name)) {
+        LARGE_INTEGER size{};
+        if (file.handle == INVALID_HANDLE_VALUE || GetFileType(file.handle)!=FILE_TYPE_DISK ||
+            !GetFileSizeEx(file.handle,&size) || !point_scene::Validate(file.handle,size.QuadPart)) return BadHeader;
+        kind = Kind::Scene;
+    } else {
+        BYTE data[4096];
+        DWORD n = 0;
+        if (!file.Read(data,sizeof(data),n)) return L"无法读取壁纸文件，或文件为空。";
+        kind = Identify(ext,data,n);
+    }
     if (kind == Kind::None) return BadHeader;
     if (expected != Kind::None && expected != kind) return L"清单中的 type 与实际壁纸资源不符。";
     source.kind = kind;
@@ -180,7 +190,7 @@ const wchar_t* Package(Source& source) {
     if (!SafeRelative(asset)) return BadPackage;
     if (expected == Kind::Scene) {
         const wchar_t* ext = std::wcsrchr(asset, L'.');
-        if (!ext || !Same(ext, L".hlsl")) return BadScene;
+        if (!ext || (!Same(ext, L".hlsl") && !point_scene::Is(asset))) return BadScene;
     }
     wchar_t joined[ARRAYSIZE(source.path)];
     const size_t base = Name(source.path) - source.path;
@@ -230,6 +240,10 @@ const wchar_t* Resolve(const wchar_t* input, Source& source) {
     return Asset(source);
 }
 } // namespace
+
+bool IsPointScene(const Source& source) {
+    return source.kind == Kind::Scene && point_scene::Is(source.path);
+}
 
 const wchar_t* ResolveSource(const wchar_t* input, Source& out) {
     Source result;

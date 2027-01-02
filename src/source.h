@@ -10,3 +10,4 @@ struct Source {
 // The caller initializes WinRT. Returns nullptr on success, otherwise a
 // static diagnostic. Manifest references can resolve only to local assets.
 const wchar_t* ResolveSource(const wchar_t* input, Source& out);
+bool IsPointScene(const Source& source);

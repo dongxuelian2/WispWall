@@ -1,8 +1,38 @@
 // Exercise the hardware backend in a hidden window without touching Explorer.
 // Run from the repository root after linking with src/scene.cpp, ole32 and windowscodecs.
 #include "renderer.h"
+#include "point_scene.h"
 #include <objbase.h>
 #include <cstdio>
+#include <strsafe.h>
+
+// One generic instance tests the external format without shipping a design.
+struct Sample {
+    wchar_t path[MAX_PATH]{};
+    bool Write() {
+        constexpr char shader[]=
+            "float4 VS(uint i:SV_VertexID,float4 a:A,float4 b:B):SV_Position {"
+            "return float4(a.xy + b.xy * float2(i&1,i>>1),0,1);}"
+            "float4 PS():SV_Target {return float4(1,1,1,.4);}";
+        constexpr point_scene::Header header{{'W','W','P','1'},1,sizeof(shader)-1,1,1,0,1,1,1,1,.01f};
+        constexpr float point[8]={-.25f,-.25f,0,0,.5f,.5f,0,0};
+        wchar_t dir[MAX_PATH],candidate[MAX_PATH];
+        if(!GetTempPathW(MAX_PATH,dir) ||
+           FAILED(StringCchPrintfW(candidate,MAX_PATH,L"%lsWispScene-%lu-%llu.wwp",dir,
+                                    GetCurrentProcessId(),GetTickCount64()))) return false;
+        HANDLE file=CreateFileW(candidate,GENERIC_WRITE,0,nullptr,CREATE_NEW,0,nullptr);
+        if(file==INVALID_HANDLE_VALUE) return false;
+        StringCchCopyW(path,MAX_PATH,candidate);
+        auto write=[&](const void* data,DWORD size) {
+            DWORD n;
+            return WriteFile(file,data,size,&n,nullptr) && n==size;
+        };
+        bool ok=write(&header,sizeof(header)) && write(point,sizeof(point)) && write(shader,sizeof(shader)-1);
+        CloseHandle(file);
+        return ok;
+    }
+    ~Sample() { if(*path) DeleteFileW(path); }
+};
 
 static bool Pump(Renderer* scene, HWND window, DWORD duration) {
     ULONGLONG end = GetTickCount64() + duration;
@@ -74,8 +104,10 @@ static bool Test(Renderer* scene, HWND w, const wchar_t* path) {
 
 int main() {
     if (FAILED(CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED))) return 2;
+    Sample sample;
+    if (!sample.Write()) return 3;
     const wchar_t* paths[] = {L":turbulence", L":aurora", L":matrix", L":sunset",
-                              L"examples/ripple.hlsl", L":starlight"};
+                              L"examples/ripple.hlsl", L":starlight",sample.path};
     bool ok = true;
     for (auto path : paths) {
         HWND w = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,

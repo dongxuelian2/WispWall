@@ -7,6 +7,7 @@
 <p align="center">
   <strong><a href="https://github.com/dongxuelian2/WispWall/releases/latest/download/WispWall-win-x64.zip">下载 Windows x64 便携版</a></strong> ·
   <a href="https://github.com/dongxuelian2/WispWall/releases/latest">发行说明</a> ·
+  <a href="https://github.com/dongxuelian2/WispWall-Collection">壁纸合集</a> ·
   <a href="https://github.com/dongxuelian2/WispWall/blob/main/docs/PERFORMANCE.md">性能测试</a> ·
   <a href="https://github.com/dongxuelian2/WispWall/issues">反馈问题</a>
 </p>
@@ -35,9 +36,19 @@
 
 - **本地壁纸**　将图片、动图、视频或已解压的壁纸包拖入窗口，也可以按 `Ctrl+O` 多选文件。单击卡片预览，双击应用。壁纸库只记录文件路径，移动文件后需要重新添加。
 - **在线壁纸**　输入关键词跨站搜索，按动态、静态或题材筛选。点开卡片预览，选择「下载并应用」。下载期间可以切换标签页，关闭整个壁纸库会取消未完成的下载。
+- **壁纸合集**　按 `Ctrl+3` 浏览 [WispWall Collection](https://github.com/dongxuelian2/WispWall-Collection)。点击「下载到本地」后，WispWall 会校验文件大小和 SHA-256，再将作品加入本地库。当前桌面保持不变，选好显示器后点击「应用壁纸」即可切换。
 - **交互场景**　WispWall 内置七款场景。试着划过「湍流」搅动彩墨，或在「元素周期表」上悬停查看原子量。点击「调整参数」可设置帧率、渲染比例和鼠标采样频率。
 
 在线壁纸和本地网页需要 [Microsoft Edge WebView2 运行时](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download-section)。请将压缩包中的 `WebView2Loader.dll` 与 `WispWall.exe` 放在同一目录。
+
+<details>
+<summary>浏览合集与离线使用</summary>
+
+新壁纸及其封面、素材和生成工具统一放在独立的 [WispWall Collection](https://github.com/dongxuelian2/WispWall-Collection) 仓库。打开「在线壁纸」旁的「壁纸合集」时才读取清单，点击「刷新」即可查看新作品。合集页使用 Windows 原生控件，无需 WebView2。
+
+下载期间可以切换标签页。关闭壁纸库前，程序会询问是否取消下载。壁纸和封面优先保存在程序旁的 `wallpapers\Collection`，无法写入时尝试保存到「图片」下的 `WispWall\Collection`。下载完成后，可从「本地壁纸」离线播放。
+
+</details>
 
 <details>
 <summary>支持的文件格式和壁纸包</summary>
@@ -49,6 +60,7 @@
 | 视频 | 推荐 H.264 编码的 MP4。静音循环，等比裁切填满屏幕。M4V、MOV、MKV、WebM、AVI 和 WMV 需要相应的系统解码器 |
 | 网页 | 本地 HTML、Canvas、WebGL。默认静音，由网页控制帧率 |
 | 着色器 | Direct3D 11 HLSL 像素着色器。参见 [ripple.hlsl](examples/ripple.hlsl) |
+| 粒子 | [WWP1 点阵壁纸](https://github.com/dongxuelian2/WispWall-Collection/blob/main/docs/point-scene.md)（`.wwp`），最大 8 MiB。Direct3D 11 实时绘制，支持调整帧率和渲染比例，无需 Python 或 WebView2 |
 
 取消静态图片时，WispWall 会尝试恢复该屏幕首次换图前的背景。如果原图已丢失、没有恢复记录或其他程序已改动背景，桌面保持原样。
 
@@ -65,7 +77,9 @@
 
 `type` 支持 `image`、`animation`、`video`、`web` 和 `shader`。清单最大为 1 MiB，文件路径须指向包内资源。Wallpaper Engine 的 `scene.pkg`、专有材质和场景脚本需要原运行时。
 
-只打开可信的网页和着色器。网页脚本可读取所在目录的资源，建议为每个网页单独建一个文件夹。WispWall 限制网页导航、弹窗和外部请求，无法提供系统级网络隔离。
+可以直接拖入 `星云.wwp`，同目录的封面命名为 `星云.wwp.jpg`。打包时在 `wispwall.json` 中填写 `{"type":"shader","file":"星云.wwp"}`。粒子壁纸不采集鼠标或音频。
+
+只打开可信来源的网页、着色器和粒子文件。`.wwp` 内含着色器源码，应用时会编译并运行。网页脚本可读取所在目录的资源，建议为每个网页单独建一个文件夹。WispWall 限制网页导航、弹窗和外部请求，无法提供系统级网络隔离。
 
 </details>
 
@@ -85,7 +99,8 @@
 
 | 快捷键 | 操作 |
 | --- | --- |
-| `Ctrl+1` / `Ctrl+2` / `Ctrl+3` | 切换到本地壁纸、在线壁纸或设置 |
+| `Ctrl+1` 至 `Ctrl+4` | 依次打开本地壁纸、在线壁纸、壁纸合集、设置 |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | 切换到下一页 / 上一页 |
 | `Ctrl+O` / `Ctrl+F` | 添加文件 / 搜索本地壁纸 |
 | 方向键 / `Enter` | 选择卡片 / 应用壁纸 |
 | `Ctrl` + 方向键 | 在自定义顺序中移动卡片 |
@@ -93,7 +108,7 @@
 
 选择「自定义顺序」并清空搜索框后，也可以拖动卡片排序。移出库会停止该动态壁纸在所有屏幕上的播放，保留源文件和 Windows 静态背景。「恢复内置」可以找回移除的内置场景。
 
-壁纸库最多保存 512 项，索引位于 `%LOCALAPPDATA%\WispWall\library.v1`。
+壁纸库最多保存 512 项，索引位于 `%LOCALAPPDATA%\WispWall\library.v2`。首次升级时读取旧版 `library.v1`，保留原有顺序和隐藏项。之后只写入新版索引，旧文件保留。
 
 </details>
 
@@ -141,6 +156,7 @@
 
 ```powershell
 .\WispWall.exe "D:\Wallpapers\lake.mp4" --monitor 2
+.\WispWall.exe "D:\Wallpapers\星云.wwp" --fps 60 --scale 100
 .\WispWall.exe :turbulence --all --global-pause
 .\WispWall.exe .\examples --audio
 .\WispWall.exe --pause

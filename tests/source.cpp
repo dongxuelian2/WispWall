@@ -86,6 +86,10 @@ bool Run() {
     CHECK(Is(p.dir + L"tiny.webp", Kind::Animation));
     CHECK(p.Write(L"sky.hlsl", "float4 main() : SV_Target { return 0; }"));
     CHECK(Is(p.dir + L"sky.hlsl", Kind::Scene));
+    CHECK(p.Write(L"truncated.wwp", "WWP1"));
+    CHECK(Is(p.dir + L"truncated.wwp", Kind::None));
+    CHECK(p.Write(L"wrong.wwp", "float4 main() : SV_Target { return 0; }"));
+    CHECK(Is(p.dir + L"wrong.wwp", Kind::None));
     CHECK(p.Write(L"index.html", "<!DOCTYPE html><canvas></canvas>"));
     CHECK(Is(p.dir + L"index.html", Kind::Web));
     CHECK(Is(p.dir + L"index.html:hidden", Kind::None));

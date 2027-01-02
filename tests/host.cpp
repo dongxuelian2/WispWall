@@ -59,6 +59,7 @@ bool Relaunch(HANDLE,const wchar_t*,HANDLE,const Desktop&){return false;}
 }
 bool OnlineDownloading(){return false;}
 bool SpaceDownloading(){return false;}
+bool CollectionDownloading(){return false;}
 void SyncPlayback(){ ++simulation::refreshCount; }
 void SyncSettings(){}
 void ShowSettings(HWND){}
@@ -90,6 +91,14 @@ void Power(DWORD value,GUID kind=GUID_ACDC_POWER_SOURCE,DWORD bytes=4){
 }
 int main(){
  Fake renderer;
+ Slot scene{};
+ Options audio{60,100,120,true};
+ scene.Configure({Kind::Scene,L":turbulence"},audio);
+ assert(!scene.Interactive());
+ scene.playing=true;
+ assert(scene.Interactive() && scene.options.audio);
+ scene.Configure({Kind::Scene,L"C:\\Example.WWP"},audio);
+ assert(!scene.Interactive() && !scene.options.audio);
  count=1;watching=tracking=true;
  slots[0].source.kind=Kind::Video;slots[0].playing=true;
  slots[0].renderer=&renderer;slots[0].window=(HWND)(INT_PTR)2;
