@@ -11,6 +11,12 @@ const providers = (() => {
     ['魔女之旅 伊蕾娜','elaina'], ['原神','genshin impact'], ['星空','starry sky'],
     ['海洋','ocean'], ['森林','forest'], ['城市','city'], ['夜景','night'],
     ['赛博朋克','cyberpunk'], ['雨天','rain'], ['像素','pixel art'],
+    ['动物','animals'], ['建筑','architecture'], ['抽象','abstract'], ['极简','minimalist'],
+    ['银河','milky way'], ['月球','moon'], ['地球','earth'], ['宇宙','universe'],
+    ['樱花','cherry blossom'], ['日落','sunset'], ['雪山','snow mountain'], ['山脉','mountains'],
+    ['海滩','beach'], ['天空','sky'], ['雪景','snow'], ['火车','train'], ['街道','street'],
+    ['鸣潮','wuthering waves'], ['崩坏星穹铁道','honkai star rail'], ['星穹铁道','honkai star rail'],
+    ['明日方舟','arknights'], ['葬送的芙莉莲','frieren'], ['芙莉莲','frieren'], ['初音未来','hatsune miku'],
     ...Object.entries(common).slice(1).map(([key, label]) => [label, key])
   ]);
   const queryText = input => terms.get(input.trim()) || input.trim();
@@ -150,5 +156,59 @@ const providers = (() => {
     },
     async detail(item) { return item; }
   };
-  return [motionBGs, desktopHut, wallhaven];
+  // This API publishes only the first N matches for a keyword. A missing
+  // keyword is a 404, not a connection failure. Always link to the credit.
+  const wallpapers = {
+    name:'Wallpapers.com', kind:'image',
+    categories:{...common, '4k':'4K'},
+    async list(category='all',query='',page=1) {
+      if (page!==1) return [];
+      const key=queryText(query).toLowerCase() || (category==='all' ? '4k' : category);
+      const slug=key==='fgo' ? 'fate-grand-order' : key.replace(/[\s/]+/g,'-');
+      if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)) return [];
+      let data;
+      try {
+        data=JSON.parse(await getText('https://wallpapers.com/api/v1/keyword/'+slug+'?limit=36'));
+      } catch(e) {
+        if (/\(404\)/.test(e.message)) return [];
+        throw e;
+      }
+      if (!Array.isArray(data.items)) throw Error('暂时无法读取壁纸列表。');
+      const items=[];
+      for (const {type,thumb,high,url,title,alt,credit_url} of data.items) {
+        if (type!=='wallpaper' || credit_url!=='https://wallpapers.com/' ||
+            !/^https:\/\/wallpapers\.com\/wallpapers\/[\w-]+\.html$/.test(url) ||
+            !/^https:\/\/wallpapers\.com\/images\/thumbnail\/[\w-]+\.(jpg|png|webp)$/.test(thumb) ||
+            !/^https:\/\/wallpapers\.com\/images\/high\/[\w-]+\.(jpg|png|webp)$/.test(high)) continue;
+        items.push({title:titleText(title || alt || 'Wallpapers.com'),url,image:thumb,file:high,
+          credit:credit_url,meta:'高清图片'});
+      }
+      return items;
+    }
+  };
+  const aniBG = {
+    name:'AniBG',kind:'image',categories:{all:'推荐',anime:'动漫',pixel:'像素',night:'夜景'},
+    async list(category='all',query='',page=1) {
+      const q=queryText(query);
+      const args=new URLSearchParams({lang:'zh',limit:16,offset:(page-1)*16});
+      if (category==='night') args.set('time','night');
+      if (category==='pixel') args.set('style','pixel-art');
+      if (q) args.set('q',q);
+      const data=JSON.parse(await getText('https://anibg.com/api/v1/search?'+args));
+      if (!Array.isArray(data.results)) throw Error('暂时无法读取场景列表。');
+      const items=[];
+      for (const {title,page:url,image} of data.results) {
+        if (!title || !/^https:\/\/anibg\.com\/zh\/backgrounds\/[\w-]+\/[\w-]+\/$/.test(url) ||
+            !/^https:\/\/anibg\.com\/i\/s\/bg-\d+\/(day|night|sunset)-1920\.jpg$/.test(image?.url) ||
+            !/^https:\/\/anibg\.com\/i\/s\/bg-\d+\/(day|night|sunset)-640\.webp$/.test(image.thumbnail)) continue;
+        const light={day:'白天',night:'夜晚',sunset:'黄昏'}[image.time];
+        if (light) items.push({title:titleText(title),url,image:image.thumbnail,file:image.url,meta:'1920×1080 · '+light});
+      }
+      items.hasNext=page*16<data.total;
+      return items;
+    }
+  };
+  const shared={queryText,titleText,common,info,notAvailable};
+  return [motionBGs, desktopHut, wallhaven, ...createVideoProviders(shared),
+          wallpapers, aniBG, ...createImageProviders(shared)];
 })();

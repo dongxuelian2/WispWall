@@ -119,7 +119,10 @@ bool Split(const wchar_t* url, wchar_t (&host)[128], const wchar_t*& path) {
     if(SpaceVideo(url)) return true;
     static const wchar_t* const hosts[] = {
         L"motionbgs.com", L"wallhaven.cc", L"th.wallhaven.cc", L"w.wallhaven.cc",
-        L"www.desktophut.com", L"media.desktophut.com"
+        L"www.desktophut.com", L"media.desktophut.com",
+        L"wallpapers.com", L"anibg.com", L"livewallpapers4free.com",
+        L"wallpaperwaves.com", L"dl.wallpaperwaves.com", L"konachan.net", L"safebooru.org",
+        L"images-api.nasa.gov", L"images-assets.nasa.gov", L"images.nasa.gov"
     };
     for (auto h:hosts) if (!_wcsicmp(h,host)) return true;
     return false;
@@ -195,7 +198,10 @@ void BaseName(wchar_t (&out)[108],const wchar_t* title,const wchar_t* url) {
     out[n]=0;
     if (!n) StringCchCopyW(out,108,L"Wallpaper");
     DWORD hash=2166136261u;
-    for (; *url && *url!=L'?'; ++url) hash=(hash ^ *url)*16777619u;
+    // Wallpaper Waves identifies a work by a permanent numeric query id.
+    // Ignore transient query parameters on direct media links as before.
+    const bool postId=wcsstr(url,L"https://wallpaperwaves.com/ww2-download.php?post=")==url;
+    for (; *url && (*url!=L'?' || postId); ++url) hash=(hash ^ *url)*16777619u;
     wchar_t tail[20];
     StringCchPrintfW(tail,20,L" · %08lx",hash);
     StringCchCatW(out,108,tail);
@@ -321,7 +327,8 @@ bool Job::Fetch() {
                 if (cancelled) return false;
                 net.CloseHandle(session);
             }
-            session.handle=net.Open(L"WispWall/1.0",WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0);
+            session.handle=net.Open(L"WispWall/0.2.0 (https://github.com/dongxuelian2/WispWall)",
+                                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,nullptr,nullptr,0);
             if (!session || !net.SetTimeouts(session,7000,10000,10000,20000))
                 return Fail(L"无法连接网络",GetLastError());
 #ifdef WINHTTP_OPTION_DISABLE_GLOBAL_POOLING
@@ -415,6 +422,13 @@ bool Job::Fetch() {
             used+=n;
         }
         if (cancelled) return false;
+        // The Safebooru list API returns 200 with an empty body for zero hits.
+        constexpr wchar_t dapi[]=L"/index.php?page=dapi&";
+        if (!used && !length && !download && !_wcsicmp(host,L"safebooru.org") &&
+            !wcsncmp(resource,dapi,ARRAYSIZE(dapi)-1)) {
+            text=new(std::nothrow) wchar_t[1]{};
+            return text || Fail(L"内存不足。");
+        }
         if (!used || (download && length && used!=length)) return Fail(L"站点返回的资源不完整。");
         if (!download) {
             int count=MultiByteToWideChar(CP_UTF8,0,body.bytes,used,nullptr,0);

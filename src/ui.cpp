@@ -14,8 +14,8 @@
 #include <algorithm>
 
 namespace {
-constexpr int maxCards=64,defaultWidth=1008,defaultHeight=628,minWidth=750,minHeight=500;
-int columns=3,rows=3,pageSize=9,cardW=198,cardH=150,gridLeft=24,gridTop=73,
+constexpr int defaultWidth=1008,defaultHeight=628,minWidth=750,minHeight=500;
+int columns=3,slots=9,cardW=198,cardH=150,gridLeft=24,gridTop=73,
     strideX=210,strideY=164,split=665,gridBottom=558,totalWidth=defaultWidth,totalHeight=defaultHeight;
 constexpr COLORREF paper=RGB(245,246,250), white=RGB(255,255,255), ink=RGB(28,34,51),
     muted=RGB(83,94,116), accent=RGB(72,69,201), faint=RGB(218,223,233),
@@ -65,8 +65,7 @@ int searchX,searchW,visibleSlots;
 bool arranging,ready,openMaximized,rememberSize;
 enum class Action { Ready, Applying, Applied, Failed, Cancelling };
 Action action;
-constexpr int localIds[]={IDC_SEARCH,IDC_SORT,IDC_REMOVE,IDC_UNDO,IDC_PREV,IDC_NEXT,
-                          IDC_TUNE,IDOK};
+constexpr int localIds[]={IDC_SEARCH,IDC_SORT,IDC_REMOVE,IDC_UNDO,IDC_TUNE,IDOK};
 constexpr int prefIds[]={IDC_STARTUP,IDC_GLOBAL,IDC_AUDIO,IDC_RESTORE,IDC_DEFAULTS,IDC_APPLY_OPTIONS,
                          IDC_DAILY,IDC_SHUFFLE,IDC_PREVIOUS,IDC_BATTERY,IDC_REMEMBER,IDC_RESET_SIZE,
                          IDC_FPS,IDC_SCALE,IDC_INPUT,IDC_FPS_SPIN,IDC_SCALE_SPIN,IDC_INPUT_SPIN};
@@ -88,7 +87,7 @@ struct Transition {
         else {float k=1-t;value=to+(from-to)*k*k*k;}
         return true;
     }
-} marker;
+} marker,scroll;
 constexpr int switchIds[]={IDC_STARTUP,IDC_GLOBAL,IDC_AUDIO,IDC_DAILY,IDC_BATTERY,IDC_REMEMBER};
 constexpr int switchCount=ARRAYSIZE(switchIds);
 Transition knobs[switchCount];
@@ -101,14 +100,14 @@ bool viewingSpace=false,undoStartup=false;
 Library* lib;
 bool loading,readOnly;
 const wchar_t* catalogFile;
-int order[Library::limit],filtered,selected,page,hot=-1;
+int order[Library::limit],filtered,selected,scrollTop,hot=-1,barGrab=-1;
 wchar_t current[1024],notice[128];
 int dpi=96;
 enum Font {Normal,Caption,Bold,Heading,Main,FontCount};
 HFONT fonts[FontCount];
 struct Thumbnail {
     HBITMAP image=nullptr;
-    int index=-1;
+    bool loaded=false;
     ULONG width=0,height=0,rate=0;
     ULONGLONG duration=0;
     void Reset() {
@@ -116,15 +115,15 @@ struct Thumbnail {
         *this={};
     }
 };
-Thumbnail thumbs[maxCards];
-constexpr UINT_PTR turnTimer=61;
+// Indexed by the library item, independent of sorting and recycled buttons.
+// Only the viewport and the detail panel retain bitmap handles.
+Thumbnail thumbs[Library::limit];
+constexpr UINT_PTR edgeTimer=61;
 void StopCardMotion();
 struct Drag {
-    int pressed=-1,from=-1,to=-1,previewPage=0,edge=0;
+    int pressed=-1,from=-1,to=-1,initialScroll=0,edge=0;
     POINT anchor{},pointer{};
     HWND ghost=nullptr;
-    // A page can borrow one card from its neighbour while making room.
-    Thumbnail extra[maxCards+1];
 } drag;
 int Scale(int x) {return MulDiv(x,dpi,96);}
 RECT Box(int x,int y,int w,int h) {return {Scale(x),Scale(y),Scale(x+w),Scale(y+h)};}
@@ -141,13 +140,45 @@ void RefreshSwitches(bool animate=false) {
     }
 }
 LRESULT Send(int id,UINT msg,WPARAM a=0,LPARAM b=0){return SendDlgItemMessageW(dialog,id,msg,a,b);}
+int RowStep(){return Scale(strideY);}
+int ViewHeight(){return Scale(gridBottom)-Scale(gridTop);}
+int ContentHeight(){return filtered ? (filtered-1)/columns*RowStep()+Scale(cardH) : 0;}
+int MaxScroll(){return std::max(0,ContentHeight()-ViewHeight());}
+int First(){return scrollTop/RowStep()*columns;}
+int CardTop(int cell){return Scale(gridTop)+(cell/columns)*RowStep()-scrollTop%RowStep();}
+int Cropped(int cell){return std::max(0,Scale(gridTop)-CardTop(cell));}
+int Reveal(int position) {
+    if(position<0) return 0;
+    int top=position/columns*RowStep();
+    int bottom=top+Scale(cardH)-ViewHeight();
+    return std::clamp(std::clamp(scrollTop,bottom,top),0,MaxScroll());
+}
 int At(int cell) {
-    int i=page*pageSize+cell;
-    return cell<0 || cell>=pageSize || i>=filtered ? -1 : order[i];
+    int i=First()+cell;
+    return cell<0 || cell>=slots || i>=filtered ? -1 : order[i];
 }
 int Pos(int index) {
     for(int i=0;i<filtered;++i) if(order[i]==index) return i;
     return -1;
+}
+void FocusSelection() {
+    if(!dialog || tab!=Local) return;
+    int cell=Pos(selected)-First();
+    bool inView=cell>=0 && cell<slots && (GetWindowLongW(Item(IDC_CARD+cell),GWL_STYLE)&WS_VISIBLE);
+    SetFocus(Item(selected<0?IDC_BROWSE:inView?IDC_CARD+cell:IDC_LOCAL));
+}
+void TrimCovers() {
+    bool needed[Library::limit]{};
+    if(selected>=0) needed[selected]=true;
+    int end=std::min(First()+slots,filtered);
+    for(int i=First();i<end;++i) needed[order[i]]=true;
+    for(int i=0;i<Library::limit;++i) if(!needed[i] && thumbs[i].loaded) thumbs[i].Reset();
+}
+RECT ScrollThumb() {
+    int h=ViewHeight();
+    int size=std::max(Scale(30),MulDiv(h,h,ContentHeight()));
+    int y=Scale(gridTop)+MulDiv(scrollTop,h-size,MaxScroll());
+    return {Scale(split-10),y,Scale(split-6),y+size};
 }
 void Fill(HDC dc,RECT r,COLORREF c) {
     SetDCBrushColor(dc,c);
@@ -204,11 +235,13 @@ HBITMAP LoadCover(const Source& s,Thumbnail& t) {
     }
     return cover;
 }
-void Picture(HDC dc,RECT r,int index,Thumbnail& t) {
+void Picture(HDC dc,RECT r,int index) {
     if(index<0 || !RectVisible(dc,&r)) return;
     auto& s=lib->items[index];
-    if(t.index!=index) {
-        t.Reset(); t.index=index; t.image=LoadCover(s,t);
+    auto& t=thumbs[index];
+    if(!t.loaded) {
+        t.loaded=true;
+        t.image=LoadCover(s,t);
     }
     int save=SaveDC(dc);
     RECT region=r;
@@ -301,7 +334,7 @@ void PaintSettings(HDC dc) {
     auto cover=Box(y,p.photo+5,pw,ph);
     if(selected>=0) {
         Title(lib->items[selected],name);
-        Picture(dc,cover,selected,thumbs[Pos(selected)%pageSize]);
+        Picture(dc,cover,selected);
     } else Round(dc,cover,paper);
     int label=y+pw+12;
     Text(dc,name,Box(label,p.photo+ph/2-19,w-pw-12,26),Bold);
@@ -349,25 +382,14 @@ void Paint(HDC dc) {
     wchar_t count[40]{};
     StringCchPrintfW(count,40,L"共 %d 款",filtered);
     Text(dc,count,Box(24,gridBottom+8,82,41),Caption,muted);
-    wchar_t pages[40];
-    StringCchPrintfW(pages,40,L"%d / %d",(drag.ghost ? drag.previewPage : page)+1,filtered ? (filtered+pageSize-1)/pageSize:1);
-    Text(dc,pages,Box(split-156,gridBottom+8,65,41),Caption,muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
+    if(MaxScroll()) Round(dc,ScrollThumb(),drag.edge || barGrab>=0 ? accent : RGB(183,190,208),2);
     if(!filtered) Text(dc,lib->count ? L"没有匹配的壁纸" : L"把文件拖进窗口，添加第一张壁纸",
              Box(20,(gridTop+gridBottom)/2-47,split-40,94),Heading,muted,DT_CENTER|DT_SINGLELINE|DT_VCENTER);
-    if(drag.ghost) {
-        auto edge=[](HDC dc,int x,bool hovering) {
-            Round(dc,Box(x,(gridTop+gridBottom)/2-54,17,108),hovering ? accent : RGB(219,221,248),8);
-            Text(dc,x<24 ? L"‹" : L"›",Box(x,(gridTop+gridBottom)/2-54,17,108),Heading,hovering ? white : accent,
-                 DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-        };
-        if(drag.previewPage>0) edge(dc,3,drag.edge<0);
-        if((drag.previewPage+1)*pageSize<filtered) edge(dc,split-20,drag.edge>0);
-    }
     Detail d;
     int x=d.x,w=d.w,y=d.info;
     if(selected>=0) {
         auto& s=lib->items[selected];
-        Picture(dc,d.cover(),selected,thumbs[Pos(selected)%pageSize]);
+        Picture(dc,d.cover(),selected);
         wchar_t title[260];
         Title(s,title);
         Text(dc,title,Box(x,d.title,w,35),Heading);
@@ -379,7 +401,7 @@ void Paint(HDC dc) {
             s.kind==Kind::Image ? L"应用后更改 Windows 静态背景，无需后台渲染。" :
             L"使用显卡实时渲染。请仅加载可信着色器。";
         Text(dc,hint,Box(x,d.title+37,w,y-d.title-44),Normal,muted,DT_WORDBREAK|DT_END_ELLIPSIS);
-        auto& t=thumbs[Pos(selected)%pageSize];
+        auto& t=thumbs[selected];
         Fill(dc,Box(x,y-5,w,1),faint);
         Text(dc,s.kind==Kind::Video?L"视频信息":Interactive(s.kind)?L"播放参数":L"壁纸信息",
             Box(x,y,w-94,32),Bold);
@@ -424,7 +446,7 @@ void Paint(HDC dc) {
 // catalogue, its undo record, or the selected wallpaper until mouse-up.
 int PreviewIndex(int cell) {
     if(!drag.ghost) return At(cell);
-    int n=drag.previewPage*pageSize+cell;
+    int n=First()+cell;
     if(n>=filtered || n==drag.to) return -1;
     if(drag.to>=0) {
         if(drag.from<=n && n<drag.to) ++n;
@@ -432,17 +454,14 @@ int PreviewIndex(int cell) {
     }
     return n;
 }
-Thumbnail& DragCover(int n) {
-    return n/pageSize==page ? thumbs[n%pageSize] : drag.extra[n%(pageSize+1)];
-}
-void CardFace(HDC dc,RECT r,int n,Thumbnail& cover,bool chosen,bool hover) {
+void CardFace(HDC dc,RECT r,int n,bool chosen,bool hover) {
     auto& s=lib->items[n];
     bool on=!lstrcmpiW(s.path,current);
     Round(dc,r,chosen ? accent : hover ? RGB(153,158,232) : faint,12);
     int border=Scale(chosen ? 2:1);
     InflateRect(&r,-border,-border);
     Round(dc,r,chosen ? RGB(237,238,255) : white,10);
-    Picture(dc,Box(6,6,cardW-12,cardH-45),n,cover);
+    Picture(dc,Box(6,6,cardW-12,cardH-45),n);
     wchar_t name[260]; Title(s,name);
     Text(dc,name,Box(12,cardH-38,cardW-(on?72:60),37),Bold,chosen ? accent : ink);
     Text(dc,on ? L"已应用" : Type(s),Box(cardW-58,cardH-38,46,37),Caption,on ? active : muted,DT_RIGHT|DT_SINGLELINE|DT_VCENTER);
@@ -450,6 +469,7 @@ void CardFace(HDC dc,RECT r,int n,Thumbnail& cover,bool chosen,bool hover) {
 void Button(const DRAWITEMSTRUCT& item,HDC dc) {
     const int id=int(item.CtlID);
     auto r=item.rcItem;
+    if(id>=IDC_CARD && id<IDC_CARD+slots) r.bottom=Scale(cardH);
     bool pressed=item.itemState&ODS_SELECTED,enabled=!(item.itemState&ODS_DISABLED);
     bool hover=id==hot;
     const bool nav=id==IDC_LOCAL || id==IDC_ONLINE || id==IDC_PREFERENCES;
@@ -468,10 +488,10 @@ void Button(const DRAWITEMSTRUCT& item,HDC dc) {
         if((item.itemState&ODS_FOCUS) && !(item.itemState&ODS_NOFOCUSRECT)) DrawFocusRect(dc,&r);
         return;
     }
-    if(id>=IDC_CARD && id<IDC_CARD+pageSize) {
+    if(id>=IDC_CARD && id<IDC_CARD+slots) {
         int cell=id-IDC_CARD,n=At(cell);
         if(n<0) return;
-        CardFace(dc,r,n,thumbs[cell],selected==n,hover);
+        CardFace(dc,r,n,selected==n,hover);
         InflateRect(&r,-Scale(1),-Scale(1));
     } else {
         wchar_t name[48];
@@ -499,11 +519,16 @@ void Button(const DRAWITEMSTRUCT& item,HDC dc) {
     }
 }
 void BufferedButton(const DRAWITEMSTRUCT& item) {
+    // The native hit rectangle is clipped to the viewport. Always compose
+    // the full face, then copy just its visible strip to the button.
+    int cell=int(item.CtlID)-IDC_CARD;
+    bool card=cell>=0 && cell<slots;
+    int height=card?Scale(cardH):item.rcItem.bottom;
     HDC dc=CreateCompatibleDC(item.hDC);
-    auto bmp=CreateCompatibleBitmap(item.hDC,item.rcItem.right,item.rcItem.bottom);
+    auto bmp=CreateCompatibleBitmap(item.hDC,item.rcItem.right,height);
     auto old=SelectObject(dc,bmp);
     Button(item,dc);
-    BitBlt(item.hDC,0,0,item.rcItem.right,item.rcItem.bottom,dc,0,0,SRCCOPY);
+    BitBlt(item.hDC,0,0,item.rcItem.right,item.rcItem.bottom,dc,0,card?Cropped(cell):0,SRCCOPY);
     SelectObject(dc,old); DeleteObject(bmp);DeleteDC(dc);
 }
 unsigned MonitorChoice() {
@@ -538,27 +563,48 @@ void SetOptions(const Options& o,bool global) {
     RefreshSwitches();
 }
 void Enable(int id,bool on){EnableWindow(Item(id),on);}
+void PlaceCards(bool rebind,bool covered=false) {
+    if(rebind) TrimCovers();
+    bool relabel[Library::limit]{};
+    HDWP moves=BeginDeferWindowPos(slots);
+    for(int c=0;c<slots;++c) {
+        HWND w=Item(IDC_CARD+c);
+        int index=At(c),top=CardTop(c),crop=Cropped(c);
+        int h=std::min(Scale(cardH),Scale(gridBottom)-top)-crop;
+        bool visible=(GetWindowLongW(w,GWL_STYLE)&WS_VISIBLE)!=0;
+        UINT flags=SWP_NOACTIVATE|SWP_NOZORDER;
+        if(covered) flags|=SWP_NOREDRAW|SWP_NOCOPYBITS;
+        if(tab!=Local || index<0 || h<=0) {
+            if(!visible) continue;
+            flags|=SWP_HIDEWINDOW|SWP_NOMOVE|SWP_NOSIZE;
+        } else {
+            if(!visible) flags|=SWP_SHOWWINDOW;
+            relabel[c]=rebind || !visible;
+        }
+        int x=Scale(gridLeft+(c%columns)*strideX),y=top+crop;
+        if(moves) moves=DeferWindowPos(moves,w,nullptr,x,y,Scale(cardW),h,flags);
+        if(!moves) SetWindowPos(w,nullptr,x,y,Scale(cardW),h,flags);
+    }
+    if(moves) EndDeferWindowPos(moves);
+    // WM_SETTEXT can synchronously draw an owner-drawn button. Finish all
+    // geometry changes first so its crop and its native bounds always agree.
+    for(int c=0;c<slots;++c) {
+        if(relabel[c]) {
+            wchar_t title[260];Title(lib->items[At(c)],title);
+            SetWindowTextW(Item(IDC_CARD+c),title);
+        }
+        if(!covered && (rebind || c<columns)) InvalidateRect(Item(IDC_CARD+c),nullptr,FALSE);
+    }
+}
 void RefreshGrid() {
     StopCardMotion();
-    const int p=drag.ghost ? drag.previewPage : page;
-    Enable(IDC_PREV,p>0);
-    Enable(IDC_NEXT,(p+1)*pageSize<filtered);
-    for(int c=0;c<pageSize;++c) {
-        HWND w=Item(IDC_CARD+c);
-        if(p*pageSize+c<filtered) {
-            if(!drag.ghost) {
-                wchar_t title[260];Title(lib->items[At(c)],title);
-                SetWindowTextW(w,title);
-            }
-            ShowWindow(w,tab==Local?SW_SHOWNOACTIVATE:SW_HIDE);
-            InvalidateRect(w,nullptr,FALSE);
-        } else {
-            ShowWindow(w,SW_HIDE);
-            if(!drag.ghost) thumbs[c].Reset();
-        }
-    }
+    PlaceCards(true);
     RECT panel=Box(0,headerHeight,split,totalHeight-headerHeight);
     InvalidateRect(dialog,&panel,FALSE);
+}
+void InvalidateThumb() {
+    auto r=Box(split-12,gridTop,9,gridBottom-gridTop+1);
+    InvalidateRect(dialog,&r,FALSE);
 }
 void SetAction(Action next) {
     action=next;
@@ -593,7 +639,8 @@ void SyncRandom() {
 void Select(int index) {
     int p=Pos(index);
     if(p<0) p=filtered?0:-1;
-    page=p<0 ? 0:p/pageSize;
+    scroll.since=0;
+    scrollTop=Reveal(p);
     selected=p<0 ? -1:order[p];
     auto kind=SelectedKind();
     const bool enabled[]={Scene(kind)||kind==Kind::Elements,Scene(kind),Interactive(kind)};
@@ -624,7 +671,7 @@ int __cdecl Compare(const void* x,const void* y) {
     int diff=lstrcmpiW(left,right);
     return diff ? diff:lstrcmpiW(a.path,b.path);
 }
-void Rebuild(int index) {
+void Rebuild(int index,int fallbackPosition=-1) {
     wchar_t query[128]{};
     GetDlgItemTextW(dialog,IDC_SEARCH,query,128);
     filtered=0;
@@ -635,6 +682,7 @@ void Rebuild(int index) {
             order[filtered++]=i;
     }
     if(lib->sort) qsort(order,filtered,sizeof(int),Compare);
+    if(filtered && fallbackPosition>=0) index=order[std::min(fallbackPosition,filtered-1)];
     Select(index);
 }
 void ClearSearch() {
@@ -706,20 +754,10 @@ void ToggleWallpaper() {
 }
 void Move(int from,int to) {
     if(!CanMove() || from<0 || from==to || !lib->Move(from,to)) return;
-    if(from/pageSize==page && to/pageSize==page) {
-        // Reuse the shell thumbnails that have already been drawn on this page.
-        const int step=to>from?1:-1;
-        auto lifted=thumbs[from%pageSize];
-        for(int i=from;i!=to;i+=step) {
-            auto& t=thumbs[i%pageSize];
-            t=thumbs[(i+step)%pageSize];
-            if(t.index==i+step) t.index=i;
-            else t.Reset();
-        }
-        thumbs[to%pageSize]=lifted;
-        if(lifted.index==from) thumbs[to%pageSize].index=to;
-        else thumbs[to%pageSize].Reset();
-    } else ClearCovers();
+    const int step=to>from?1:-1;
+    auto lifted=thumbs[from];
+    for(int i=from;i!=to;i+=step) thumbs[i]=thumbs[i+step];
+    thumbs[to]=lifted;
     Rebuild(to);
     Save();
 }
@@ -731,8 +769,7 @@ void Remove() {
     StopUsing(removed.path);
     if(!lstrcmpiW(current,removed.path)) current[0]=0;
     ClearCovers();
-    Rebuild(-1);
-    if(filtered) Select(order[i<filtered?i:filtered-1]);
+    Rebuild(-1,i);
     Save();
 }
 void Undo() {
@@ -740,10 +777,6 @@ void Undo() {
     if(i<0) return;
     ClearSearch(); ClearCovers(); Rebuild(i);
     Save();
-}
-void Page(int delta) {
-    int first=(page+delta)*pageSize;
-    if(first>=0 && first<filtered) Select(order[first]);
 }
 struct Import {
     int last=-1,failed=0,oldCount=lib->count;
@@ -819,77 +852,134 @@ void Highlight(int id) {
 }
 #include "drag_motion.h"
 
+void ScrollTo(int offset) {
+    if(scrollTop==offset) return;
+    if(!motion.scrolling) {
+        StopCardMotion();
+        if(IsWindowVisible(dialog) && !IsIconic(dialog)) {
+            auto r=CardMotion::Area();
+            auto layer=CreateWindowExW(0,L"Static",nullptr,WS_CHILD|WS_DISABLED|WS_CLIPSIBLINGS,
+                r.left,r.top,r.right-r.left,r.bottom-r.top,dialog,nullptr,GetModuleHandleW(nullptr),nullptr);
+            if(layer && motion.InitScroll() && SetWindowSubclass(layer,MotionProc,1,0)) {
+                motion.layer=layer;
+                SetWindowPos(layer,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW|SWP_NOREDRAW);
+            } else {
+                if(layer) DestroyWindow(layer);
+                motion.Clear();
+            }
+        }
+    }
+    int previous=First(),cell=GetDlgCtrlID(GetFocus())-IDC_CARD;
+    scrollTop=offset;
+    PlaceCards(previous!=First(),motion.scrolling);
+    InvalidateThumb();
+    if(cell>=0 && cell<slots) {
+        int next=previous+cell-First();
+        if(next>=0 && next<slots && (GetWindowLongW(Item(IDC_CARD+next),GWL_STYLE)&WS_VISIBLE))
+            SetFocus(Item(IDC_CARD+next));
+        else SetFocus(Item(IDC_LOCAL));
+    }
+    if(motion.scrolling) {
+        RedrawWindow(motion.layer,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_NOERASE);
+        if(!SetTimer(motion.layer,1,120,nullptr)) StopCardMotion();
+    }
+}
+
 void FinishDrag(bool drop=false) {
     drag.pressed=-1;
     if(!drag.ghost) return;
     const int from=drag.from,to=drag.to;
-    KillTimer(dialog,turnTimer);
+    KillTimer(dialog,edgeTimer);
     const bool commit=drop && to>=0 && CanMove();
     motion.Land(commit?to:from,!commit);
-    for(auto& t:drag.extra) t.Reset();
     drag={};
     if(GetCapture()==dialog) ReleaseCapture();
     SetCursor(LoadCursorW(nullptr,IDC_ARROW));
     if(commit) {
         if(from==to) Select(to);
         else Move(from,to);
-        SetFocus(Item(IDC_CARD+to%pageSize));
+        FocusSelection();
     } else RefreshGrid();
     motion.committing=false;
     motion.Repaint();
     if(!motion.ticking) StopCardMotion();
 }
 void PositionDrag(POINT p,int delta=0) {
-    const int previous=drag.previewPage;
+    const int previous=scrollTop,first=First();
     const bool moved=drag.to==-2 || drag.pointer.x!=p.x || drag.pointer.y!=p.y;
     if(!moved && !delta) return;
-    if(previous+delta>=0 && (previous+delta)*pageSize<filtered) drag.previewPage+=delta;
+    scrollTop=std::clamp(scrollTop+delta,0,MaxScroll());
+    if(first!=First()) TrimCovers();
     drag.pointer=p;
     int to=-1,edge=0;
     RECT grid=Box(0,headerHeight,split,gridBottom-headerHeight);
     if(PtInRect(&grid,p)) {
-        int prior=drag.to!=-1 && previous==drag.previewPage ?
-            (drag.to<0 ? drag.from : drag.to)%pageSize : -1;
+        int prior=(drag.to==-2?drag.from:drag.to)-First();
         int col=CardMotion::Cell(p.x,gridLeft,strideX,cardW,columns,prior<0?-1:prior%columns);
-        int row=CardMotion::Cell(p.y,gridTop,strideY,cardH,rows,prior<0?-1:prior/columns);
-        int slot=row*columns+col;
-        to=drag.previewPage*pageSize+(slot<pageSize ? slot : pageSize-1);
+        int y=p.y-CardTop(0)+(RowStep()-Scale(cardH))/2;
+        int row=std::max(0,y/RowStep());
+        if(prior>=0 && y>=prior/columns*RowStep()-Scale(8) &&
+           y<(prior/columns+1)*RowStep()+Scale(8)) row=prior/columns;
+        row=std::clamp(row,Cropped(0)>=Scale(cardH)?1:0,(Scale(gridBottom)-1-CardTop(0))/RowStep());
+        to=First()+row*columns+col;
         if(to>=filtered) to=filtered-1;
-        if(p.x<Scale(gridLeft<24?gridLeft:24) && drag.previewPage>0) edge=-1;
-        int right=CardMotion::Right();
-        if(p.x>=Scale(right>split-24?right:split-24) && (drag.previewPage+1)*pageSize<filtered) edge=1;
+        if(p.y<grid.top+Scale(28) && scrollTop>0) edge=-1;
+        if(p.y>=grid.bottom-Scale(28) && scrollTop<MaxScroll()) edge=1;
     }
     if(drag.edge!=edge) {
-        RECT markers=Box(0,headerHeight,gridLeft,gridBottom-headerHeight);
-        if(drag.edge<0 || edge<0) InvalidateRect(dialog,&markers,FALSE);
-        markers.left=Scale(CardMotion::Right());
-        markers.right=Scale(split);
-        if(drag.edge>0 || edge>0) InvalidateRect(dialog,&markers,FALSE);
-        KillTimer(dialog,turnTimer);
+        InvalidateThumb();
+        KillTimer(dialog,edgeTimer);
         drag.edge=edge;
-        if(edge) SetTimer(dialog,turnTimer,550,nullptr);
+        if(edge) SetTimer(dialog,edgeTimer,260,nullptr);
     }
     SetCursor(LoadCursorW(nullptr,to<0?IDC_NO:IDC_SIZEALL));
-    // Only page changes need to update the native buttons beneath the overlay.
-    bool newPage=drag.to==-2 || previous!=drag.previewPage;
-    if(drag.to!=to || newPage) {
-        if(!newPage) {
-            if(drag.to>=0) motion.TrackSlot(drag.to%pageSize);
-            if(to>=0) motion.TrackSlot(to%pageSize);
+    bool scrolled=drag.to==-2 || previous!=scrollTop;
+    if(scrolled) InvalidateThumb();
+    if(drag.to!=to) {
+        if(!scrolled) {
+            if(drag.to>=0) motion.TrackSlot(drag.to-First());
+            if(to>=0) motion.TrackSlot(to-First());
         }
         drag.to=to;
-        motion.Arrange(CardMotion::Now());
-        if(newPage) RefreshGrid();
-    }
-    motion.Repaint(!newPage);
+    } else if(!scrolled) {motion.Repaint(true);return;}
+    motion.Arrange(CardMotion::Now());
+    motion.Repaint(!scrolled);
+}
+void Wheel(int delta) {
+    if(!delta || !MaxScroll() || barGrab>=0 || drag.pressed>=0) return;
+    UINT lines=3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES,0,&lines,0);
+    if(!lines) return;
+    int distance=lines==WHEEL_PAGESCROLL ? ViewHeight() :
+        std::min(ViewHeight(),int(std::min(lines,100u))*Scale(36));
+    int step=MulDiv(-delta,distance,WHEEL_DELTA);
+    if(drag.ghost) { PositionDrag(drag.pointer,step);return; }
+    // Accumulate wheel notches against the pending target. High-resolution
+    // trackpad deltas already carry their own timing and should not lag.
+    bool smooth=abs(delta)>=WHEEL_DELTA && AnimateUI();
+    int start=smooth && scroll.since ? int(scroll.to) : scrollTop;
+    int target=std::clamp(start+step,0,MaxScroll());
+    scroll.value=float(scrollTop);
+    scroll.Set(float(target),smooth);
+    if(scroll.since && !SetTimer(dialog,chromeTimer,15,nullptr)) scroll.since=0;
+    if(!scroll.since) ScrollTo(target);
+}
+void DragThumb(int y) {
+    if(MaxScroll()==0) return;
+    RECT thumb=ScrollThumb();
+    if(y-barGrab==thumb.top) return;
+    int travel=ViewHeight()-(thumb.bottom-thumb.top);
+    int offset=std::clamp(y-barGrab-Scale(gridTop),0,travel);
+    ScrollTo(MulDiv(offset,MaxScroll(),travel));
 }
 void BeginDrag(HWND card,POINT p) {
     drag.from=At(drag.pressed-IDC_CARD);
     drag.pressed=-1;
     if(drag.from<0 || !CanMove() || filtered<2) return;
-    drag.previewPage=page;
+    drag.initialScroll=scrollTop;
+    drag.anchor.y+=Cropped(drag.from-First());
     MapWindowPoints(card,dialog,&p,1);
-    // Transfer capture so that hiding a card on a shorter page cannot abort a drag.
+    // Keep capture while the source card scrolls out of view.
     SetCapture(dialog);
     if(GetCapture()!=dialog) return;
     StopCardMotion();
@@ -905,9 +995,9 @@ void BeginDrag(HWND card,POINT p) {
     drag.ghost=motion.layer=layer;
     Highlight(-1);
     // Absorb the dead zone during lift-off without adding lag to subsequent moves.
-    int slot=drag.from%pageSize;
+    int slot=drag.from-First();
     int dx=p.x-drag.anchor.x-Scale(gridLeft+(slot%columns)*strideX);
-    int dy=p.y-drag.anchor.y-Scale(gridTop+(slot/columns)*strideY);
+    int dy=p.y-drag.anchor.y-CardTop(slot);
     if(abs(dx)<=Scale(16) && abs(dy)<=Scale(16)) motion.pickup={dx,dy};
     drag.to=-2; // force the initial repaint even when dragged outside the grid
     PositionDrag(p);
@@ -921,6 +1011,7 @@ int DragThreshold(int metric) {
     return system>Scale(8) ? system : Scale(8);
 }
 LRESULT CALLBACK ButtonProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR id,DWORD_PTR) {
+    if(msg==WM_ERASEBKGND && id>=IDC_CARD) return TRUE;
     if(msg==WM_MOUSEMOVE && !drag.ghost) {
         if(hot!=int(id)) {
             Highlight(int(id));
@@ -940,7 +1031,8 @@ LRESULT CALLBACK ButtonProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR id,DWORD_
     if(msg==WM_SETCURSOR && LOWORD(b)==HTCLIENT) {
         SetCursor(LoadCursorW(nullptr,IDC_HAND));return TRUE;
     }
-    if(msg==WM_LBUTTONDOWN && id>=IDC_CARD && id<UINT_PTR(IDC_CARD+pageSize)) {
+    if(msg==WM_LBUTTONDOWN && id>=IDC_CARD && id<UINT_PTR(IDC_CARD+slots)) {
+        scroll.since=0;
         StopCardMotion();
         if(CanMove()) {
             drag.pressed=int(id);
@@ -1031,10 +1123,14 @@ LRESULT CALLBACK ChoiceProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR
 void StepChrome() {
     auto now=GetTickCount64();
     bool active=false;
+    if(scroll.Step(now)) {
+        ScrollTo(int(scroll.value+.5f));
+        active=scroll.since!=0;
+    }
     if(marker.Step(now)) {
         RECT r=Box(0,54,287,6);
         InvalidateRect(dialog,&r,FALSE);
-        active=marker.since!=0;
+        active|=marker.since!=0;
     }
     for(int i=0;i<switchCount;++i) if(knobs[i].Step(now)) {
         InvalidateRect(Item(switchIds[i]),nullptr,FALSE);
@@ -1073,6 +1169,9 @@ SIZE OuterSize(int width,int height,UINT density) {
     return {r.right-r.left,r.bottom-r.top};
 }
 void MeasureGrid() {
+    int first=First(),step=RowStep(),p=Pos(selected);
+    bool keepSelected=p>=first && p<first+slots &&
+        CardTop(p-first)>=Scale(gridTop) && CardTop(p-first)+Scale(cardH)<=Scale(gridBottom);
     split=totalWidth-std::clamp((totalWidth*34+50)/100,270,500);
     gridBottom=totalHeight-70;
     const int usable=split-47,space=gridBottom-gridTop;
@@ -1084,12 +1183,14 @@ void MeasureGrid() {
     columns=std::clamp((usable+12+95)/210,2,8);
     cardW=std::min({(usable+12)/columns-12,maxWidth,320});
     cardH=((cardW-12)*9+8)/16+45;
-    rows=std::clamp((space+14)/(cardH+14),2,8);
     strideX=cardW+12;
     strideY=cardH+14;
     gridLeft=(split-columns*strideX+12)/2;
-    pageSize=columns*rows;
-    page=selected>=0?std::max(Pos(selected),0)/pageSize:0;
+    // Reserve one extra row for partially visible cards on both edges.
+    slots=std::min(Library::limit,columns*((ViewHeight()+RowStep()-1)/RowStep()+1));
+    scroll.since=0;
+    scrollTop=std::min(MaxScroll(),first/columns*RowStep()+MulDiv(scrollTop%step,RowStep(),step));
+    if(keepSelected) scrollTop=Reveal(p);
 }
 void Arrange(bool rebuild=false) {
     if(arranging || IsIconic(dialog)) return;
@@ -1102,7 +1203,6 @@ void Arrange(bool rebuild=false) {
     totalHeight=std::max(minHeight,MulDiv(bounds.bottom,96,dpi));
     normalBounds.maximized=IsZoomed(dialog)!=FALSE;
     if(!normalBounds.maximized) {normalBounds.width=totalWidth; normalBounds.height=totalHeight;}
-    int oldPage=page,oldSize=pageSize;
     MeasureGrid();
     HFONT old[FontCount]{};
     if(rebuild) {
@@ -1113,7 +1213,7 @@ void Arrange(bool rebuild=false) {
                 DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Microsoft YaHei UI");
         }
     }
-    HDWP moves=BeginDeferWindowPos(pageSize+34);
+    HDWP moves=BeginDeferWindowPos(36);
     auto control=[&](int id,const wchar_t* cls,const wchar_t* label,DWORD style,int l,int t,int w,int h,DWORD ex=0){
         HWND child=Item(id);
         bool create=!child;
@@ -1125,6 +1225,7 @@ void Arrange(bool rebuild=false) {
             if(!lstrcmpW(cls,L"ComboBox")) SetWindowSubclass(child,ChoiceProc,id,0);
         }
         if(rebuild || create) SendMessageW(child,WM_SETFONT,WPARAM(fonts[Normal]),FALSE);
+        if(id>=IDC_CARD) return; // Placed and clipped together in PlaceCards().
         constexpr auto flags=SWP_NOACTIVATE|SWP_NOZORDER;
         if(moves) moves=DeferWindowPos(moves,child,nullptr,Scale(l),Scale(t),Scale(w),Scale(h),flags);
         if(!moves) SetWindowPos(child,nullptr,Scale(l),Scale(t),Scale(w),Scale(h),flags);
@@ -1162,18 +1263,14 @@ void Arrange(bool rebuild=false) {
     const wchar_t* add=compact?L"＋ 添加":L"＋ 添加壁纸";
     button(IDC_BROWSE,add,addX,12,addW,36);
     if(GetWindowTextLengthW(Item(IDC_BROWSE))!=int(wcslen(add))) SetWindowTextW(Item(IDC_BROWSE),add);
-    for(int i=0;i<pageSize;++i)
-        button(IDC_CARD+i,L"",gridLeft+(i%columns)*strideX,gridTop+(i/columns)*strideY,cardW,cardH);
-    for(int i=pageSize;i<visibleSlots;++i) {
+    for(int i=0;i<slots;++i) button(IDC_CARD+i,L"",0,0,0,0);
+    for(int i=slots;i<visibleSlots;++i) {
         ShowWindow(Item(IDC_CARD+i),SW_HIDE);
-        thumbs[i].Reset();
     }
-    visibleSlots=pageSize;
-    int removeX=std::min(133,split-392);
+    visibleSlots=slots;
+    int removeX=split-24-154;
     button(IDC_REMOVE,L"移出库",removeX,gridBottom+14,82,32);
     button(IDC_UNDO,L"撤销",removeX+90,gridBottom+14,64,32);
-    button(IDC_PREV,L"上一页",split-224,gridBottom+14,68,32);
-    button(IDC_NEXT,L"下一页",split-91,gridBottom+14,68,32);
     Detail d;
     button(IDC_TUNE,L"调整参数",d.x+d.w-94,d.info,94,32);
     button(IDOK,L"应用壁纸",d.x,d.bottom,d.w,40);
@@ -1213,10 +1310,9 @@ void Arrange(bool rebuild=false) {
         ShowWindow(Item(IDC_MONITOR),SW_SHOWNA);
         ShowWindow(Item(IDC_BROWSE),SW_SHOWNA);
         TabControls();
-    } else if(oldSize!=pageSize || oldPage!=page || rebuild) {
+    } else {
         RefreshGrid();
-        if(tab==Local && selected>=0 && focus>=IDC_CARD && focus<IDC_CARD+maxCards)
-            SetFocus(Item(IDC_CARD+Pos(selected)%pageSize));
+        if(tab==Local && focus>=IDC_CARD && focus<IDC_CARD+Library::limit) FocusSelection();
     }
     if(tab==Online) {
         if(viewingSpace) LayoutSpace(WebBounds()); else LayoutOnline(WebBounds());
@@ -1234,6 +1330,7 @@ void Layout(UINT requested,const RECT* suggested=nullptr) {
     GetMonitorInfoW(monitor,&mi);
     RECT area=mi.rcWork;
     LONG aw=area.right-area.left,ah=area.bottom-area.top;
+    int previousStep=RowStep();
     dpi=int(requested);
     SIZE minimum;
     do {
@@ -1241,6 +1338,7 @@ void Layout(UINT requested,const RECT* suggested=nullptr) {
         if((minimum.cx<=aw && minimum.cy<=ah) || dpi<=60) break;
         --dpi;
     } while(true);
+    scrollTop=MulDiv(scrollTop,RowStep(),previousStep);
     SIZE sz=OuterSize(normalBounds.width,normalBounds.height,requested);
     if(suggested) sz={suggested->right-suggested->left,suggested->bottom-suggested->top};
     LONG width=std::min(aw,std::max(minimum.cx,sz.cx)),height=std::min(ah,std::max(minimum.cy,sz.cy));
@@ -1257,7 +1355,9 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
     case WM_INITDIALOG:
         dialog=w;
         ready=arranging=false;
-        visibleSlots=filtered=page=downloaded=0;
+        visibleSlots=filtered=scrollTop=downloaded=0;
+        barGrab=-1;
+        scroll={};
         ReadSize();
         tab=backTab=Local;
         viewingSpace=undoStartup=false;
@@ -1284,7 +1384,7 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         ListDisplays();
         LoadDisplay();
         if(readOnly) Notify(L"无法读取原壁纸库，已进入临时模式，未覆盖原数据。");
-        SetFocus(Item(selected<0?IDC_BROWSE:IDC_CARD+Pos(selected)%pageSize));
+        FocusSelection();
         return FALSE;
     case WM_DROPFILES:FinishDrag();Drop(HDROP(a));return TRUE;
     case WM_GETMINMAXINFO:
@@ -1336,6 +1436,7 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         return TRUE;
     }
     case WM_DRAWITEM:
+        if(motion.scrolling && a>=IDC_CARD && a<UINT(IDC_CARD+slots)) return TRUE;
         if(lib && (a==IDC_DRAG || reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlType==ODT_BUTTON)) {
             BufferedButton(*reinterpret_cast<DRAWITEMSTRUCT*>(b));
             return TRUE;
@@ -1351,6 +1452,11 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
     case WM_CAPTURECHANGED:
     case WM_CANCELMODE:
     case WM_RBUTTONDOWN:
+        if(barGrab>=0) {
+            barGrab=-1;
+            if(GetCapture()==dialog) ReleaseCapture();
+            InvalidateThumb();
+        }
         FinishDrag();
         break;
     case WM_DESTROY:
@@ -1362,8 +1468,27 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         CloseSpace();
         CloseOnline();
         break;
+    case WM_LBUTTONDOWN:
+        if(tab==Local && !drag.ghost && MaxScroll()) {
+            POINT p{GET_X_LPARAM(b),GET_Y_LPARAM(b)};
+            RECT track=Box(split-17,gridTop,17,gridBottom-gridTop);
+            if(!PtInRect(&track,p)) break;
+            scroll.since=0;
+            auto thumb=ScrollThumb();
+            barGrab=p.y>=thumb.top && p.y<thumb.bottom?p.y-thumb.top:(thumb.bottom-thumb.top)/2;
+            SetCapture(dialog);
+            DragThumb(p.y);
+            InvalidateThumb();
+            return TRUE;
+        }
+        break;
     case WM_MOUSEMOVE:
     case WM_LBUTTONUP:
+        if(barGrab>=0) {
+            DragThumb(GET_Y_LPARAM(b));
+            if(msg==WM_LBUTTONUP || !(a&MK_LBUTTON)) ReleaseCapture();
+            return TRUE;
+        }
         if(!drag.ghost) break;
         if(msg==WM_LBUTTONUP || (a&MK_LBUTTON))
             PositionDrag({GET_X_LPARAM(b),GET_Y_LPARAM(b)});
@@ -1371,14 +1496,13 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         return TRUE;
     case WM_TIMER:
         if(a==chromeTimer) {StepChrome();return TRUE;}
-        if(a!=turnTimer || !drag.ghost || !drag.edge) break;
-        PositionDrag(drag.pointer,drag.edge);
+        if(a!=edgeTimer || !drag.ghost || !drag.edge) break;
+        SetTimer(dialog,edgeTimer,16,nullptr);
+        PositionDrag(drag.pointer,drag.edge*Scale(8));
         return TRUE;
     case WM_MOUSEWHEEL: {
         if(tab!=Local) break;
-        int delta=GET_WHEEL_DELTA_WPARAM(a)>0?-1:1;
-        if(drag.ghost) PositionDrag(drag.pointer,delta);
-        else Page(delta);
+        Wheel(GET_WHEEL_DELTA_WPARAM(a));
         return TRUE;
     }
     case WM_COMMAND: {
@@ -1395,8 +1519,10 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         else if(id==IDC_MONITOR && event==CBN_SELCHANGE) LoadDisplay();
         else if(id==IDC_SORT && event==CBN_SELCHANGE) {
             lib->sort=int(Send(IDC_SORT,CB_GETCURSEL));Rebuild(selected);Save();
-        } else if(tab==Local && id>=IDC_CARD && id<IDC_CARD+pageSize && (event==BN_CLICKED || event==BN_DBLCLK)) {
-            Select(At(id-IDC_CARD));if(event==BN_DBLCLK) Apply();
+        } else if(tab==Local && id>=IDC_CARD && id<IDC_CARD+slots && (event==BN_CLICKED || event==BN_DBLCLK)) {
+            Select(At(id-IDC_CARD));
+            FocusSelection();
+            if(event==BN_DBLCLK) Apply();
         } else if(event!=BN_CLICKED) return FALSE;
         else if(id==IDOK) {if(tab==Local) ToggleWallpaper();}
         else if(id==IDCANCEL || id==IDC_BACK) {
@@ -1412,7 +1538,6 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         else if(id==IDC_APPLY_OPTIONS && tab==Preferences) {
             if(Apply()) SwitchTab(Local);
         }
-        else if(id==IDC_PREV || id==IDC_NEXT) Page(id==IDC_PREV?-1:1);
         else if(id==IDC_REMOVE) Remove();
         else if(id==IDC_UNDO) Undo();
         else if(tab!=Preferences) return FALSE;
@@ -1505,6 +1630,8 @@ void SyncPlayback() {
 void SwitchTab(int index) {
     if(!dialog || index<0 || index>2 || int(tab)==index) return;
     FinishDrag();
+    scroll.since=0;
+    if(barGrab>=0) ReleaseCapture();
     StopCardMotion();
     Highlight(-1);
     if(tab==Online) {
@@ -1525,7 +1652,7 @@ void SwitchTab(int index) {
         SetFocus(Item(IDC_PREFERENCES));
     } else if(tab==Local) {
         SyncPlayback();
-        SetFocus(Item(selected<0?IDC_BROWSE:IDC_CARD+Pos(selected)%pageSize));
+        FocusSelection();
     } else ShowOnline(dialog,WebBounds());
     Notify();
 }
@@ -1569,6 +1696,17 @@ void SyncSettings(){
 void CloseSettings(){if(dialog) DestroyWindow(dialog);}
 bool FilterSettings(MSG* m) {
     if(!dialog) return false;
+    // With focus-based wheel routing, an edit or a closed combo can still
+    // own the message even though the pointer has returned to the grid.
+    if(m->message==WM_MOUSEWHEEL && tab==Local && IsChild(dialog,m->hwnd)) {
+        int id=GetDlgCtrlID(m->hwnd);
+        if(id==IDC_SEARCH || ((id==IDC_SORT || id==IDC_MONITOR) && !Send(id,CB_GETDROPPEDSTATE))) {
+            POINT p{GET_X_LPARAM(m->lParam),GET_Y_LPARAM(m->lParam)};
+            ScreenToClient(dialog,&p);
+            RECT grid=Box(0,headerHeight,split,gridBottom-headerHeight);
+            if(PtInRect(&grid,p)) { Wheel(GET_WHEEL_DELTA_WPARAM(m->wParam));return true; }
+        }
+    }
     if(m->message==WM_KEYDOWN && (m->hwnd==dialog || IsChild(dialog,m->hwnd))) {
         int id=GetDlgCtrlID(m->hwnd);
         const bool ctrl=(GetKeyState(VK_CONTROL)&0x8000)!=0;
@@ -1584,16 +1722,22 @@ bool FilterSettings(MSG* m) {
         if(tab!=Local) return IsDialogMessageW(dialog,m)!=FALSE;
         if(k==VK_ESCAPE && GetWindowTextLengthW(Item(IDC_SEARCH))) {ClearSearch();Rebuild(selected);return true;}
         if(id!=IDC_SEARCH && (id<IDC_FPS || id>IDC_INPUT) && ctrl && k=='Z') {Undo();return true;}
-        if(id>=IDC_CARD && id<IDC_CARD+pageSize) {
+        if(id>=IDC_CARD && id<IDC_CARD+slots) {
             int index=At(id-IDC_CARD);
-            if(k==VK_DELETE) {Select(index);Remove();return true;}
-            if(k==VK_RETURN) {Select(index);Apply();return true;}
+            if(index<0) return true;
+            if(k==VK_DELETE) {Select(index);Remove();FocusSelection();return true;}
+            if(k==VK_RETURN) {Select(index);Apply();FocusSelection();return true;}
+            if(k==VK_HOME || k==VK_END || k==VK_PRIOR || k==VK_NEXT) {
+                int jump=columns*std::max(1,ViewHeight()/RowStep());
+                int p=k==VK_HOME?0:k==VK_END?filtered-1:std::clamp(Pos(index)+(k==VK_NEXT?jump:-jump),0,filtered-1);
+                Select(order[p]);FocusSelection();return true;
+            }
             int delta=k==VK_LEFT?-1:k==VK_RIGHT?1:k==VK_DOWN?columns:k==VK_UP?-columns:0;
             if(delta) {
                 int p=Pos(index)+delta;
                 if(ctrl) Move(index,index+delta);
                 else if(p>=0 && p<filtered) Select(order[p]);
-                if(selected>=0) SetFocus(Item(IDC_CARD+Pos(selected)%pageSize));
+                if(selected>=0) FocusSelection();
                 return true;
             }
         }

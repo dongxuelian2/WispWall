@@ -52,9 +52,9 @@ constexpr wchar_t catalogClass[]=L"WispWall.Discover";
 // third-party JavaScript is needed for browsing.
 HRESULT Navigate(ICoreWebView2* view) {
     HMODULE app=GetModuleHandleW(nullptr);
-    HRSRC src[3];
+    HRSRC src[5];
     DWORD size=0;
-    for (int i=0;i<3;++i) {
+    for (unsigned i=0;i<ARRAYSIZE(src);++i) {
         src[i]=FindResourceW(app,MAKEINTRESOURCEW(180+i),RT_RCDATA);
         if (!src[i]) return E_FAIL;
         size+=SizeofResource(app,src[i]);
@@ -98,8 +98,8 @@ struct Catalog final :
     ComPtr<ICoreWebView2Environment10> env;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2_8> view;
-    // Three source lists can load independently, with one slot left for a
-    // wallpaper detail page. Downloads have a separate lifetime.
+    // The catalog queues lists three at a time, leaving one slot available
+    // for a wallpaper detail page. Downloads have a separate lifetime.
     Job* pages[4]{};
     Job* file=nullptr;
 
@@ -279,7 +279,7 @@ struct Catalog final :
         if (!wcsncmp(msg,L"restore\t",8)) {
             if (GetWindowLongPtrW(window,GWL_STYLE)&WS_VISIBLE) return;
             size_t n=wcslen(msg)+1;
-            if (n>262144) return;
+            if (n>1048576) return;
             auto copy=new(std::nothrow) wchar_t[n];
             if (!copy) return;
             StringCchCopyW(copy,n,msg);

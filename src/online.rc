@@ -1,3 +1,5 @@
 180 RCDATA "online.html"
-181 RCDATA "providers.js"
-182 RCDATA "online.js"
+181 RCDATA "providers_images.js"
+182 RCDATA "providers_video.js"
+183 RCDATA "providers.js"
+184 RCDATA "online.js"
