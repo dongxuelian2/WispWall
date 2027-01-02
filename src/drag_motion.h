@@ -19,6 +19,8 @@ struct CardMotion {
     HBITMAP frame=nullptr,card=nullptr,shadow=nullptr,raised=nullptr;
     Slide* slides=nullptr;
     int capacity=0;
+    bool scrolling=false;
+    int cachedFirst=-1,cachedHot=-1,cachedFocus=-1;
     bool enabled=false,ticking=false,committing=false,landing=false;
     double raisedAt=0,until=0,landAt=0,landTime=0,paintAt=0;
     Pose release{},target{};
@@ -91,6 +93,53 @@ struct CardMotion {
         CardFace(scratch,r,n,chosen,false);
         SelectObject(scratch,old);
         return image;
+    }
+    // During wheel movement keep a strip of whole rows, including the parts
+    // clipped at both edges. A change in scroll offset is then a single blit.
+    static int StripHeight() {return ((ViewHeight()+RowStep()-1)/RowStep()+1)*RowStep();}
+    bool InitScroll() {
+        RECT area=Area();
+        HDC dc=GetDC(dialog);
+        if(!dc) return false;
+        buffer=CreateCompatibleDC(dc);
+        frame=CreateCompatibleBitmap(dc,area.right-area.left,StripHeight());
+        ReleaseDC(dialog,dc);
+        scrolling=buffer && frame && SelectObject(buffer,frame);
+        return scrolling;
+    }
+    void DrawScroll(HDC output) {
+        RECT area=Area();
+        int w=area.right-area.left,h=StripHeight(),first=First();
+        int delta=cachedFirst<0?h:(first-cachedFirst)/columns*RowStep();
+        // Keep the overlapping rows on a boundary crossing. No resampling
+        // of a scaled cover and no new bitmap allocation for each tick.
+        if(delta && abs(delta)<h)
+            BitBlt(buffer,0,std::max(0,-delta),w,h-abs(delta),buffer,0,std::max(0,delta),SRCCOPY);
+        int keptTop=std::clamp(-delta,0,h),keptBottom=std::clamp(h-delta,0,h);
+        if(delta>0) Fill(buffer,{0,keptBottom,w,h},paper);
+        if(delta<0) Fill(buffer,{0,0,w,keptTop},paper);
+        auto position=[first](int id) {
+            int cell=id-IDC_CARD;
+            return cell>=0 && cell<slots ? first+cell : -1;
+        };
+        int hover=position(hot),focus=position(GetDlgCtrlID(GetFocus()));
+        if(focus>=0 && (SendMessageW(dialog,WM_QUERYUISTATE,0,0)&UISF_HIDEFOCUS)) focus=-1;
+        for(int cell=0;cell<slots && first+cell<filtered;++cell) {
+            int pos=first+cell,y=cell/columns*RowStep();
+            if(y>=keptTop && y<keptBottom && (pos==cachedHot)==(pos==hover) &&
+               (pos==cachedFocus)==(pos==focus)) continue;
+            DRAWITEMSTRUCT item{};
+            item.CtlID=IDC_CARD+cell;
+            item.itemState=pos==focus ? ODS_FOCUS : 0;
+            item.rcItem=Box(0,0,cardW,cardH);
+            int saved=SaveDC(buffer);
+            SetViewportOrgEx(buffer,X(cell%columns),y,nullptr);
+            IntersectClipRect(buffer,0,0,item.rcItem.right,item.rcItem.bottom);
+            Button(item,buffer);
+            RestoreDC(buffer,saved);
+        }
+        cachedFirst=first;cachedHot=hover;cachedFocus=focus;
+        BitBlt(output,0,0,w,ViewHeight(),buffer,0,scrollTop%RowStep(),SRCCOPY);
     }
     bool Init() {
         // Allow a neighbouring item to slide into the viewport.
@@ -281,6 +330,7 @@ LRESULT CALLBACK MotionProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR
     case WM_NCHITTEST:return HTTRANSPARENT;
     case WM_ERASEBKGND:return TRUE;
     case WM_PRINTCLIENT: {
+        if(motion.scrolling) {motion.DrawScroll(HDC(a));return 0;}
         RECT area;
         GetClientRect(w,&area);
         motion.Draw(HDC(a),area,CardMotion::Now());
@@ -290,13 +340,20 @@ LRESULT CALLBACK MotionProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR,DWORD_PTR
         PAINTSTRUCT ps;
         HDC dc=BeginPaint(w,&ps);
         // Use the same instant as Damage() to keep fast returns inside the clip.
-        motion.Draw(dc,ps.rcPaint,motion.paintAt?motion.paintAt:CardMotion::Now());
+        if(motion.scrolling) motion.DrawScroll(dc);
+        else motion.Draw(dc,ps.rcPaint,motion.paintAt?motion.paintAt:CardMotion::Now());
         motion.paintAt=0;
         EndPaint(w,&ps);
         return 0;
     }
     case WM_TIMER:
         if(a!=1) break;
+        if(motion.scrolling) {
+            StopCardMotion();
+            auto area=CardMotion::Area();
+            RedrawWindow(dialog,&area,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN|RDW_NOERASE|RDW_UPDATENOW);
+            return 0;
+        }
         if(CardMotion::Now()>=motion.until) {
             KillTimer(w,1);
             motion.ticking=false;

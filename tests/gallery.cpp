@@ -111,6 +111,63 @@ static void Resize(int width,int height) {
         assert(r.right>r.left && r.bottom>r.top);
     }
 }
+// Exercise the real HWND repaint order without showing or activating a window.
+// Sample the surface immediately, before a pending WM_PAINT could hide a flash.
+static void CheckScrollFrames() {
+    Resize(defaultWidth,defaultHeight);
+    Rebuild(0);
+    auto style=GetWindowLongPtrW(dialog,GWL_EXSTYLE);
+    SetWindowLongPtrW(dialog,GWL_EXSTYLE,(style & ~WS_EX_APPWINDOW) | WS_EX_LAYERED |
+                      WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT);
+    assert(SetLayeredWindowAttributes(dialog,0,0,LWA_ALPHA));
+    ShowWindow(dialog,SW_SHOWNOACTIVATE);
+    ClearCovers();
+    auto color=[](int n,int half) {return RGB(32+n%191,half?180:75,117);};
+    int step=RowStep();
+    HBITMAP strip=nullptr;
+    bool clippedTop=false,clippedBottom=false;
+    for(int offset:{step/3,step/2,step+step/3,step*8,step/3,0}) {
+        int first=offset/step*columns;
+        HDC dc=GetDC(dialog),tile=CreateCompatibleDC(dc);
+        for(int i=first;i<std::min(first+slots,filtered);++i) {
+            auto& cover=thumbs[order[i]];
+            if(cover.image) continue;
+            cover.loaded=true;
+            cover.image=CreateCompatibleBitmap(dc,160,90);
+            assert(cover.image);
+            auto old=SelectObject(tile,cover.image);
+            Fill(tile,{0,0,160,45},color(i,0));
+            Fill(tile,{0,45,160,90},color(i,1));
+            SelectObject(tile,old);
+        }
+        DeleteDC(tile);
+        ReleaseDC(dialog,dc);
+        ScrollTo(offset);
+        assert(motion.scrolling && motion.frame && (!strip || strip==motion.frame));
+        strip=motion.frame;
+        dc=GetDCEx(dialog,nullptr,DCX_CACHE);
+        assert(dc);
+        for(int c=0;c<slots && first+c<filtered;++c) {
+            int x=Scale(gridLeft+c%columns*strideX+cardW/3);
+            int y=Scale(gridTop)+(first+c)/columns*step-offset;
+            for(int half:{0,1}) {
+                int sample=y+Scale(6+(cardH-45)*(1+2*half)/4);
+                if(sample<Scale(gridTop) || sample>=Scale(gridBottom)) continue;
+                clippedTop|=y<Scale(gridTop);
+                clippedBottom|=y+Scale(cardH)>Scale(gridBottom);
+                assert(GetPixel(dc,x,sample)==color(first+c,half));
+            }
+        }
+        ReleaseDC(dialog,dc);
+    }
+    assert(clippedTop && clippedBottom);
+    SendMessageW(motion.layer,WM_TIMER,1,0);
+    assert(!motion.scrolling && !motion.frame && !motion.layer && !motion.buffer);
+    auto dc=GetDCEx(dialog,nullptr,DCX_CACHE);
+    assert(dc && GetPixel(dc,Scale(gridLeft+cardW/3),Scale(gridTop+20))==color(0,0));
+    ReleaseDC(dialog,dc);
+    ShowWindow(dialog,SW_HIDE);
+}
 int main() {
     assert(SUCCEEDED(CoInitialize(nullptr)));
     wchar_t title[260];
@@ -351,6 +408,7 @@ int main() {
     assert(First()>0 && At(Library::limit-1-First())==Library::limit-1);
     for(int i=0;i<Library::limit;++i) assert(thumbs[i].loaded==(i==0 || i>=First()));
     assert(selected==0 && !Shown(IDC_CARD+Library::limit-First()));
+    CheckScrollFrames();
     SetDlgItemTextW(dialog,IDC_SEARCH,L"周期表");
     assert(!scrollTop && !MaxScroll() && filtered==1 && Shown(IDC_CARD));
     CloseSettings();

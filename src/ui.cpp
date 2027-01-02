@@ -563,31 +563,38 @@ void SetOptions(const Options& o,bool global) {
     RefreshSwitches();
 }
 void Enable(int id,bool on){EnableWindow(Item(id),on);}
-void PlaceCards(bool rebind) {
+void PlaceCards(bool rebind,bool covered=false) {
     if(rebind) TrimCovers();
+    bool relabel[Library::limit]{};
     HDWP moves=BeginDeferWindowPos(slots);
     for(int c=0;c<slots;++c) {
         HWND w=Item(IDC_CARD+c);
         int index=At(c),top=CardTop(c),crop=Cropped(c);
         int h=std::min(Scale(cardH),Scale(gridBottom)-top)-crop;
         bool visible=(GetWindowLongW(w,GWL_STYLE)&WS_VISIBLE)!=0;
+        UINT flags=SWP_NOACTIVATE|SWP_NOZORDER;
+        if(covered) flags|=SWP_NOREDRAW|SWP_NOCOPYBITS;
         if(tab!=Local || index<0 || h<=0) {
-            if(visible) ShowWindow(w,SW_HIDE);
-            continue;
-        }
-        if(rebind || !visible) {
-            wchar_t title[260];Title(lib->items[index],title);
-            SetWindowTextW(w,title);
+            if(!visible) continue;
+            flags|=SWP_HIDEWINDOW|SWP_NOMOVE|SWP_NOSIZE;
+        } else {
+            if(!visible) flags|=SWP_SHOWWINDOW;
+            relabel[c]=rebind || !visible;
         }
         int x=Scale(gridLeft+(c%columns)*strideX),y=top+crop;
-        UINT flags=SWP_NOACTIVATE|SWP_NOZORDER|(visible?0:SWP_SHOWWINDOW);
         if(moves) moves=DeferWindowPos(moves,w,nullptr,x,y,Scale(cardW),h,flags);
         if(!moves) SetWindowPos(w,nullptr,x,y,Scale(cardW),h,flags);
-        // Interior buttons move with their existing pixels. At the upper
-        // clipping boundary we expose a different part of the same cover.
-        if(rebind || c<columns) InvalidateRect(w,nullptr,FALSE);
     }
     if(moves) EndDeferWindowPos(moves);
+    // WM_SETTEXT can synchronously draw an owner-drawn button. Finish all
+    // geometry changes first so its crop and its native bounds always agree.
+    for(int c=0;c<slots;++c) {
+        if(relabel[c]) {
+            wchar_t title[260];Title(lib->items[At(c)],title);
+            SetWindowTextW(Item(IDC_CARD+c),title);
+        }
+        if(!covered && (rebind || c<columns)) InvalidateRect(Item(IDC_CARD+c),nullptr,FALSE);
+    }
 }
 void RefreshGrid() {
     StopCardMotion();
@@ -598,20 +605,6 @@ void RefreshGrid() {
 void InvalidateThumb() {
     auto r=Box(split-12,gridTop,9,gridBottom-gridTop+1);
     InvalidateRect(dialog,&r,FALSE);
-}
-void ScrollTo(int offset) {
-    if(scrollTop==offset) return;
-    StopCardMotion();
-    int previous=First(),cell=GetDlgCtrlID(GetFocus())-IDC_CARD;
-    scrollTop=offset;
-    PlaceCards(previous!=First());
-    InvalidateThumb();
-    if(cell>=0 && cell<slots) {
-        int next=previous+cell-First();
-        if(next>=0 && next<slots && (GetWindowLongW(Item(IDC_CARD+next),GWL_STYLE)&WS_VISIBLE))
-            SetFocus(Item(IDC_CARD+next));
-        else SetFocus(Item(IDC_LOCAL));
-    }
 }
 void SetAction(Action next) {
     action=next;
@@ -859,6 +852,39 @@ void Highlight(int id) {
 }
 #include "drag_motion.h"
 
+void ScrollTo(int offset) {
+    if(scrollTop==offset) return;
+    if(!motion.scrolling) {
+        StopCardMotion();
+        if(IsWindowVisible(dialog) && !IsIconic(dialog)) {
+            auto r=CardMotion::Area();
+            auto layer=CreateWindowExW(0,L"Static",nullptr,WS_CHILD|WS_DISABLED|WS_CLIPSIBLINGS,
+                r.left,r.top,r.right-r.left,r.bottom-r.top,dialog,nullptr,GetModuleHandleW(nullptr),nullptr);
+            if(layer && motion.InitScroll() && SetWindowSubclass(layer,MotionProc,1,0)) {
+                motion.layer=layer;
+                SetWindowPos(layer,HWND_TOP,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE|SWP_SHOWWINDOW|SWP_NOREDRAW);
+            } else {
+                if(layer) DestroyWindow(layer);
+                motion.Clear();
+            }
+        }
+    }
+    int previous=First(),cell=GetDlgCtrlID(GetFocus())-IDC_CARD;
+    scrollTop=offset;
+    PlaceCards(previous!=First(),motion.scrolling);
+    InvalidateThumb();
+    if(cell>=0 && cell<slots) {
+        int next=previous+cell-First();
+        if(next>=0 && next<slots && (GetWindowLongW(Item(IDC_CARD+next),GWL_STYLE)&WS_VISIBLE))
+            SetFocus(Item(IDC_CARD+next));
+        else SetFocus(Item(IDC_LOCAL));
+    }
+    if(motion.scrolling) {
+        RedrawWindow(motion.layer,nullptr,nullptr,RDW_INVALIDATE|RDW_UPDATENOW|RDW_NOERASE);
+        if(!SetTimer(motion.layer,1,120,nullptr)) StopCardMotion();
+    }
+}
+
 void FinishDrag(bool drop=false) {
     drag.pressed=-1;
     if(!drag.ghost) return;
@@ -985,6 +1011,7 @@ int DragThreshold(int metric) {
     return system>Scale(8) ? system : Scale(8);
 }
 LRESULT CALLBACK ButtonProc(HWND w,UINT msg,WPARAM a,LPARAM b,UINT_PTR id,DWORD_PTR) {
+    if(msg==WM_ERASEBKGND && id>=IDC_CARD) return TRUE;
     if(msg==WM_MOUSEMOVE && !drag.ghost) {
         if(hot!=int(id)) {
             Highlight(int(id));
@@ -1409,6 +1436,7 @@ INT_PTR CALLBACK SettingsProc(HWND w,UINT msg,WPARAM a,LPARAM b) {
         return TRUE;
     }
     case WM_DRAWITEM:
+        if(motion.scrolling && a>=IDC_CARD && a<UINT(IDC_CARD+slots)) return TRUE;
         if(lib && (a==IDC_DRAG || reinterpret_cast<DRAWITEMSTRUCT*>(b)->CtlType==ODT_BUTTON)) {
             BufferedButton(*reinterpret_cast<DRAWITEMSTRUCT*>(b));
             return TRUE;
